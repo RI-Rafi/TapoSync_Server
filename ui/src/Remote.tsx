@@ -23,6 +23,7 @@ export default function Remote({ api, save, st, play, go, refresh }) {
   const [v, set] = useState<any>(null),
     [busy, wait] = useState(""),
     [error, fail] = useState("");
+  const [range, setRange] = useState("today");
   const [dest, target] = useState(""),
     [index, choose] = useState(-1),
     [progress, report] = useState(null);
@@ -104,11 +105,25 @@ export default function Remote({ api, save, st, play, go, refresh }) {
   const automatic = (cam, on) =>
     save(
       "remote/automatic/" + cam.id,
-      { enabled: on, selection: v?.selection, camera: v?.camera },
+      {
+        enabled: on,
+        selection: v?.selection,
+        camera: v?.camera,
+        ...(on && !cam.automatic ? { range } : {}),
+      },
       refresh,
       on
         ? "Allow this recorder to save the authorized Tapo session with Windows encryption and download clips automatically after restarts?"
         : "Stop automatic downloads and remove this camera’s saved Tapo session?",
+    );
+  const changeRange = (cam, next) =>
+    save(
+      "remote/automatic/" + cam.id + "/range",
+      { range: next },
+      refresh,
+      next === "today"
+        ? "Start at midnight today in the camera’s time zone? Earlier pending clips will be skipped. Saved recordings stay in place."
+        : "Include all available SD recordings within this camera’s retention window, including older clips?",
     );
   const clip = v?.clips?.[index];
   const reason = (c) =>
@@ -140,6 +155,22 @@ export default function Remote({ api, save, st, play, go, refresh }) {
               </span>
               <button onClick={() => go(3)}>
                 {c.speed || 0} / {c.limit} kbps · Bandwidth
+              </button>
+            </div>
+            <div className="row">
+              <span>
+                {c.sd_from
+                  ? typeof c.sd_from === "number"
+                    ? "Today onward · waiting for camera time"
+                    : "From " + dateLabel(c.sd_from) + " onward · camera time"
+                  : "Full retention window · newest first"}
+              </span>
+              <button
+                onClick={() =>
+                  changeRange(c, c.sd_from ? "retention" : "today")
+                }
+              >
+                {c.sd_from ? "Include earlier clips" : "Today onward"}
               </button>
             </div>
             <small>
@@ -306,6 +337,25 @@ export default function Remote({ api, save, st, play, go, refresh }) {
       {selected && (
         <section className="panel">
           <h2>SD card · {selected.model}</h2>
+          {destination && !destination.automatic && (
+            <label>
+              Automatic download range
+              <select
+                value={range}
+                disabled={locked}
+                onChange={(e) => setRange(e.target.value)}
+              >
+                <option value="today">Today onward</option>
+                <option value="retention">Full retention window</option>
+              </select>
+              <small>
+                {range === "today"
+                  ? "Includes completed clips since midnight in camera time and new recordings on following days. The start date stays fixed after restarts."
+                  : "Includes earlier eligible recordings and all new clips, newest first."}{" "}
+                Manual downloads are unaffected.
+              </small>
+            </label>
+          )}
           {destination && (
             <div className="hint">
               <ShieldCheck />

@@ -98,6 +98,40 @@ def install_remote(app, security, store, transfer, engine):
                 current["remote"] = Connection()
             return current["remote"].show()
 
+    def stop_worker(cid):
+        worker = engine.workers.get(cid)
+        if worker:
+            worker[0].set()
+
+    def start_value(mode):
+        if mode == "today":
+            # Save the time of the decision even when the camera is offline.
+            # The worker resolves it once, using the camera's own calendar.
+            return int(time.time())
+        if mode == "retention":
+            return ""
+        raise HTTPException(400, "Choose Today onward or Full retention window.")
+
+    @app.post("/api/remote/automatic/{cid}/range")
+    def change_range(request: Request, cid: str, data: dict):
+        machine_only(request)
+        security.confirm(request, data)
+        start = start_value(data.get("range"))
+        with security.lock, store.mutex:
+            cam = store.cameras().get(cid)
+            if not cam or cam.source != "direct" or not store.get("auto:" + cid):
+                raise HTTPException(409, "Enable automatic downloads first.")
+            store.set("sdfrom:" + cid, start)
+            stop_worker(cid)
+        store.log(
+            "settings",
+            "Automatic SD downloads start today."
+            if start
+            else "Automatic SD downloads include the full retention window.",
+            cid,
+        )
+        return {"ok": True}
+
     @app.post("/api/remote/automatic/{cid}")
     def automatic(request: Request, cid: str, data: dict):
         machine_only(request)
@@ -138,14 +172,22 @@ def install_remote(app, security, store, transfer, engine):
                         "device": t.selected["deviceId"],
                         "model": model_code(cam.model),
                     }
-                    store.set(key, protect(json.dumps(saved).encode()))
+                    with store.mutex, store.db as db:
+                        if not store.get(key):
+                            start = start_value(data.get("range", "retention"))
+                            db.execute(
+                                "INSERT OR REPLACE INTO config(k,v) VALUES(?,?)",
+                                ("sdfrom:" + cid, start),
+                            )
+                        db.execute(
+                            "INSERT OR REPLACE INTO config(k,v) VALUES(?,?)",
+                            (key, protect(json.dumps(saved).encode())),
+                        )
                 finally:
                     conn.lock.release()
             else:
-                store.run("DELETE FROM config WHERE k=?", (key,))
-            worker = engine.workers.get(cid)
-            if worker:
-                worker[0].set()
+                store.run("DELETE FROM config WHERE k IN (?,?)", (key, "sdfrom:" + cid))
+            stop_worker(cid)
         store.log(
             "settings",
             "Automatic SD downloads enabled."

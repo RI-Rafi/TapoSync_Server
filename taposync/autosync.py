@@ -4,6 +4,7 @@ import json
 import re
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 from .media import finish
@@ -115,7 +116,20 @@ class Sync:
     def discover(self, t):
         self.check()
         now = time.time()
-        t.calendar(0, min(31, self.cfg.days))
+        zone = t.calendar(0, min(31, self.cfg.days))
+        key = "sdfrom:" + self.cid
+        first = self.s.get(key, "")
+        if isinstance(first, int):
+            # Freeze the start date. Deriving it from the current clock on every
+            # scan would skip eligible footage after an overnight outage.
+            local_day = datetime.fromtimestamp(
+                first, TapoCloud._parse_camera_timezone(zone)
+            ).strftime("%Y%m%d")
+            with self.s.mutex:
+                if self.s.get(key) != first:
+                    raise Paused()
+                self.s.set(key, local_day)
+            first = local_day
         history = now >= self.next_history
         found = {}
         seen = {
@@ -127,10 +141,13 @@ class Sync:
         }
         for day in t.dates if history else t.dates[:1]:
             self.check()
+            if first and day < first:
+                continue
             t.read_day(day)
             for c in t.clips:
                 if (
                     now - self.cfg.days * DAY <= c.start
+                    and (not first or c.local.strftime("%Y%m%d") >= first)
                     and c.end <= now - 15
                     and c.start not in seen
                     and 0 < c.seconds <= MAX_SECONDS
@@ -229,7 +246,7 @@ class Sync:
                 self.speed = 0
                 if self.stop.is_set():
                     break
-                if self.queue and time.monotonic() - started >= 300:
+                if self.queue and time.monotonic() - started >= 60:
                     self.next_history = 0
                     return
                 if self.queue <= 0:

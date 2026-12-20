@@ -140,6 +140,9 @@ def build(engine: Engine, lan_host=""):
                     "id": cid,
                     "auth": auth,
                     "automatic": bool(cam.source == "direct" and s.get("auto:" + cid)),
+                    "sd_from": s.get("sdfrom:" + cid, "")
+                    if cam.source == "direct"
+                    else "",
                     **rec,
                     **live,
                     "limit": cam.speed(now),
@@ -223,7 +226,10 @@ def build(engine: Engine, lan_host=""):
             if data.source != "direct" or (
                 cid in cameras and cameras[cid].model != data.model
             ):
-                s.run("DELETE FROM config WHERE k=?", ("auto:" + cid,))
+                s.run(
+                    "DELETE FROM config WHERE k IN (?,?)",
+                    ("auto:" + cid, "sdfrom:" + cid),
+                )
         if auth and cid in engine.workers:
             engine.workers[cid][0].set()
         s.log("settings", "Camera settings saved.", cid)

@@ -211,3 +211,65 @@ def test_metered_relay_uses_real_read_path(db, monkeypatch):
     assert tick[0] == pytest.approx(len(body) / 10000)
     assert max(c.args[0] for c in sock.recv.call_args_list) <= 1250
     client.close()
+
+
+def test_today_onward_uses_selection_day_even_after_outage(db, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    import threading
+    from taposync import autosync
+    from taposync.relay import Clip
+
+    cid = "camera-2"
+    tz = timezone(timedelta(hours=6))
+    midnight = datetime(2026, 5, 2, tzinfo=tz)
+    # At selection the UTC date was still May 1. The first successful SD
+    # scan takes place after midnight on May 3 in the camera's time zone.
+    db.set("sdfrom:" + cid, int(midnight.timestamp()) + 300)
+    now = int(midnight.timestamp()) + 86400 + 3600
+    monkeypatch.setattr(autosync, "time", SimpleNamespace(time=lambda: now))
+
+    def clip(offset):
+        local = midnight + timedelta(seconds=offset)
+        start = int(local.timestamp())
+        return Clip(start, start + 30, local)
+
+    previous, first, later, new, open_clip = [
+        clip(k) for k in (-1, 0, 200, 86500, 89999)
+    ]
+    queried = []
+
+    class Card:
+        dates = ["20260503", "20260502", "20260501"]
+
+        def calendar(self, *args):
+            return "UTC+06:00"
+
+        def read_day(self, day):
+            queried.append(day)
+            self.clips = {
+                "20260501": [previous],
+                "20260502": [previous, first, later],
+                "20260503": [new, open_clip],
+            }[day]
+
+    def scan(store):
+        return autosync.Sync(
+            store,
+            cid,
+            store.cameras()[cid],
+            threading.Event(),
+            lambda *a, **kw: None,
+            threading.Lock(),
+        ).discover(Card())
+
+    assert scan(db) == [new, later, first]
+    assert queried == ["20260503", "20260502"]
+    assert db.get("sdfrom:" + cid) == "20260502"
+    db.run("INSERT INTO sd_saved VALUES(?,?)", (cid, later.start))
+    reboot = Store(db.home)
+    try:
+        assert scan(reboot) == [new, first]
+        reboot.set("sdfrom:" + cid, "")
+        assert scan(reboot) == [new, first, previous]
+    finally:
+        reboot.db.close()

@@ -257,3 +257,30 @@ def test_automatic_after_restart(dashboard, monkeypatch):
         "automatic/camera-2", enabled=False, confirmPassword=login["password"]
     ).is_success
     assert not s.get("auto:camera-2")
+
+
+@pytest.mark.parametrize("initial", ["today", "retention"])
+def test_automatic_range_change_and_renewal(dashboard, initial):
+    s, c, login, post, info = dashboard
+    selected = c.get("/api/remote").json()
+    confirm = {"confirmPassword": login["password"]}
+    command = dict(enabled=True, camera=0, selection=selected["selection"], **confirm)
+    endpoint = "automatic/camera-2"
+    assert post(endpoint, range=initial, **command).is_success
+    assert bool(c.get("/api/state").json()["cameras"][1]["sd_from"]) == (
+        initial == "today"
+    )
+    s.set("sdfrom:camera-2", "20260502")
+    assert post(endpoint, **command).is_success
+    assert s.get("sdfrom:camera-2") == "20260502"
+    token = s.get("auto:camera-2")
+    assert post("disconnect").is_success
+    assert post(endpoint + "/range", range="today").status_code == 401
+    assert post(endpoint + "/range", range="unknown", **confirm).status_code == 400
+    assert post(endpoint + "/range", range="retention", **confirm).is_success
+    assert not s.get("sdfrom:camera-2")
+    assert post(endpoint + "/range", range="today", **confirm).is_success
+    assert abs(s.get("sdfrom:camera-2") - time.time()) < 10
+    assert s.get("auto:camera-2") == token
+    assert post(endpoint, enabled=False, **confirm).is_success
+    assert s.get("sdfrom:camera-2") is None
