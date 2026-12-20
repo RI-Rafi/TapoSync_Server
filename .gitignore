@@ -39,3 +39,11 @@
 !/ui/src/Security.tsx
 !/ui/src/security.css
 !/ui/src/style.css
+
+# Generated Topo sources and binaries stay excluded.
+!/tools/prepare_remote.py
+!/taposync/relay.py
+!/taposync/remote.py
+!/tests/test_remote.py
+!/ui/src/Remote.tsx
+!/ui/src/remote.css

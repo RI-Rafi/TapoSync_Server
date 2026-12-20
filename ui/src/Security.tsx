@@ -301,6 +301,7 @@ const actions = {
   settings: "Apply storage settings",
   cameras: "Save camera settings",
   pin: "Change clip protection",
+  remote: "Enable Remote Tapo",
   link: "Connect cloud account",
   unlink: "Disconnect cloud account",
 };

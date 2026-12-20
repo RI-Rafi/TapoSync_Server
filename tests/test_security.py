@@ -217,6 +217,9 @@ def test_selected_browser_and_ip(host):
     action = {**CONFIRM, "device": row["id"]}
     assert c.post("/api/security/approve", json=action).is_success
     assert remote.post("/api/login", json=LOGIN).json()["ok"]
+    assert remote.get("/api/remote").status_code == 403
+    assert remote.post("/api/remote/enable", json=CONFIRM).status_code == 403
+    assert remote.post("/api/remote/login", json={}).status_code == 403
     assert c.post("/api/security/select", json=action).is_success
     change = {**CONFIRM, "password": NEW}
     assert c.post("/api/security/password", json=change).status_code == 403

@@ -49,6 +49,7 @@ import {
 } from "lucide-react";
 import "@fontsource-variable/inter";
 import "@fontsource-variable/manrope";
+import Remote from "./Remote";
 import CameraArt from "./CameraArt";
 import "./style.css";
 import { Security, Gate, useAutoLock, Confirm } from "./Security";
@@ -63,6 +64,7 @@ const nav = [
   ["Activity log", ScrollText],
   ["Host", Monitor],
   ["Security", Shield],
+  ["Remote Tapo", Globe2],
 ] as const;
 const providers = { drive: "Google Drive", mega: "MEGA", none: "No cloud" };
 const modes = {
@@ -251,9 +253,8 @@ function form(obj, put) {
 const note = (
   <div className="hint">
     <CircleHelp />
-    This firmware supports remote downloads inside the Tapo mobile app.
-    Automatic Windows access is unverified. To archive exported clips, choose
-    Export folder.
+    Save this source, then open Remote Tapo on the recorder laptop to select SD
+    recordings. The hourly schedule applies only to Export folder.
   </div>
 );
 function CameraForm({ camera, close, save }) {
@@ -1281,21 +1282,24 @@ function App({ lock }) {
           <img src="/icon.svg" />
           TapoSync
         </div>
-        {nav.map(([label, Icon], i) => (
-          <div key={label}>
-            {(i === 0 || i === 4) && (
-              <div className="group">{i ? "System" : "Workspace"}</div>
-            )}
-            <button
-              onClick={() => go(i)}
-              className={"nav " + (page === i ? "active" : "")}
-            >
-              <Icon />
-              {label}
-              {i === 1 && <span className="count">{cs.length}</span>}
-            </button>
-          </div>
-        ))}
+        {[0, 1, 2, 9, 3, 4, 5, 6, 7, 8].map((i) => {
+          const [label, Icon] = nav[i];
+          return (
+            <div key={label}>
+              {(i === 0 || i === 4) && (
+                <div className="group">{i ? "System" : "Workspace"}</div>
+              )}
+              <button
+                onClick={() => go(i)}
+                className={"nav " + (page === i ? "active" : "")}
+              >
+                <Icon />
+                {label}
+                {i === 1 && <span className="count">{cs.length}</span>}
+              </button>
+            </div>
+          );
+        })}
         <div className="spacer" />
         <button className="server" onClick={() => go(7)}>
           <div className="servericon">
@@ -1372,6 +1376,7 @@ function App({ lock }) {
                     "Recent connectivity, recording and storage events.",
                     "Recorder health and storage.",
                     "Manage sign-in, trusted browsers and recording privacy.",
+                    "Browse a camera’s SD card and import one recording at a time.",
                   ][page]
                 }
               </p>
@@ -1512,6 +1517,16 @@ function App({ lock }) {
             </section>
           )}
           {page === 7 && <Host st={st} />}
+          {page === 9 && (
+            <Remote
+              api={api}
+              save={save}
+              st={st}
+              play={play}
+              go={go}
+              refresh={refresh}
+            />
+          )}
           {page === 8 && <Security api={api} save={save} lock={signOut} />}
         </div>
       </main>

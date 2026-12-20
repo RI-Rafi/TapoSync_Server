@@ -124,7 +124,7 @@ def build(engine: Engine, lan_host=""):
             )
             rec["latest"] = latest[0]["id"] if latest else None
             status = (
-                "App access only"
+                "Manual download"
                 if cam.source == "direct"
                 else ("Starting" if cam.enabled else "Setup required")
             )
@@ -202,7 +202,8 @@ def build(engine: Engine, lan_host=""):
                 )
         if data.source == "direct" and data.enabled:
             raise HTTPException(
-                409, "Direct WAN download has no verified API. Choose an export folder."
+                409,
+                "Use Remote Tapo to download manually. Scheduled downloads require an export folder.",
             )
         if (
             cid in cameras
@@ -292,6 +293,9 @@ def build(engine: Engine, lan_host=""):
         return {"ok": True}
 
     transfer = threading.Lock()
+    from .remote import install_remote
+
+    install_remote(app, security, s, transfer)
 
     @app.post("/api/import/{cid}")
     async def import_event(request: Request, cid: str, start: int):

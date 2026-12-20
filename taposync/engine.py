@@ -77,7 +77,7 @@ class Engine:
                     inbox(self.s, cid, cfg, stop, report)
                     stop.wait(15)
                 else:
-                    report("App access only")
+                    report("Manual download")
                     return
             except Exception as e:  # noqa: BLE001 - supervisor logs the fault and retries the worker
                 if stop.is_set():

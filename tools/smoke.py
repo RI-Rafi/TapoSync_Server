@@ -80,6 +80,16 @@ with tempfile.TemporaryDirectory() as d:
                 port["port"] == 8765 and port["loopback"]
                 for port in c.get("/api/security").json()["ports"]
             )
+            assert c.get("/api/remote").json()["step"] == "off"
+            assert (
+                c.post("/api/remote/enable", json={"confirmPassword": password})
+                .raise_for_status()
+                .json()["step"]
+                == "login"
+            )
+            assert c.post("/api/remote/disconnect", json={}).json()["step"] == "off"
+            assert (base / "_internal/taposync/certs/tapo-cloud-roots.pem").is_file()
+            assert (base / "TOPO-LICENSE.txt").is_file()
             state = c.get("/api/state").raise_for_status().json()
             assert (
                 Path(state["settings"]["archive"]).parent.resolve() == Path(d).resolve()

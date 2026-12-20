@@ -32,6 +32,8 @@ try {
     Expand-Archive -LiteralPath 'bin/rclone.zip' -DestinationPath bin -Force
     Copy-Item 'bin/rclone-v1.76.1-windows-amd64/rclone.exe' bin/rclone.exe -Force
     Copy-Item '.venv/Lib/site-packages/imageio_ffmpeg/binaries/ffmpeg*.exe' bin/ffmpeg.exe -Force
+    & $python tools/prepare_remote.py
+    if ($LASTEXITCODE) { throw 'Could not verify the Remote Tapo client.' }
     & $python -c "from run import icon_image;icon_image().save('ui/icon.ico')"
     if ($LASTEXITCODE) { throw 'Python setup failed' }
     Push-Location ui
@@ -45,7 +47,7 @@ try {
     }
     & $python -m pytest -q
     if ($LASTEXITCODE) { throw 'Checks failed' }
-    & $python -m PyInstaller --noconfirm --onedir --windowed --name TapoSync --icon ui/icon.ico --hidden-import pystray._win32 --hidden-import uvicorn.logging --hidden-import uvicorn.loops.asyncio --hidden-import uvicorn.protocols.http.h11_impl --hidden-import uvicorn.lifespan.on --collect-submodules av --exclude-module pytest --exclude-module tkinter run.py
+    & $python -m PyInstaller --noconfirm --onedir --windowed --name TapoSync --icon ui/icon.ico --hidden-import pystray._win32 --hidden-import uvicorn.logging --hidden-import uvicorn.loops.asyncio --hidden-import uvicorn.protocols.http.h11_impl --hidden-import uvicorn.lifespan.on --collect-submodules av --add-data "taposync/certs/tapo-cloud-roots.pem;taposync/certs" --exclude-module pytest --exclude-module tkinter run.py
     if ($LASTEXITCODE) { throw 'Packaging failed' }
     $release=Join-Path $PWD 'dist\TapoSync'
     New-Item -Path "$release\bin","$release\ui" -ItemType Directory -Force | Out-Null
@@ -54,6 +56,7 @@ try {
     Copy-Item -Path 'tools\StartOnBoot.ps1','tools\Install.ps1','tools\Recover.py','README.md' -Destination $release
     Copy-Item 'ui/node_modules/@fontsource-variable/inter/LICENSE' "$release\Inter-LICENSE.txt"
     Copy-Item 'ui/node_modules/@fontsource-variable/manrope/LICENSE' "$release\Manrope-LICENSE.txt"
+    Copy-Item 'taposync/TOPO-LICENSE.txt' $release
     if ($Install) {
         & (Join-Path $release 'Install.ps1')
     } else {

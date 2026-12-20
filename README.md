@@ -1,6 +1,6 @@
 # TapoSync for Windows
 
-TapoSync records compatible RTSP cameras, imports exported video, and can back up selected clips to Google Drive or MEGA. This Windows x64 pilot runs locally. Both example camera profiles start disabled.
+TapoSync records compatible RTSP cameras, imports remote SD clips and exported video, and can back up selected clips to Google Drive or MEGA. This Windows x64 pilot runs locally. Both example camera profiles start disabled.
 
 ## Clone and install on a Windows server
 
@@ -34,14 +34,23 @@ A restart signs out all browsers. If **Create your login** reappears, stop befor
 
 Source control contains no runtime profile. Set up the server separately and reconnect the cameras and cloud provider there. Back up the data folder privately with TapoSync stopped. Store the recovery kit separately. Avoid running two recorders against the same cameras during migration.
 
-## Import exported recordings
+## Remote Tapo · experimental
 
-**Camera 2** starts in app-only mode. The program cannot directly download remote SD recordings through the Tapo relay. Use one of the following workflows.
+1. Use the dashboard on the recorder laptop. In **Cameras**, **Camera 2** defaults to the **Remote Tapo** source and C210 model. Check that model, audio, retention and cloud settings match your intended destination. To use another model, add a Remote Tapo camera profile for it. Keep existing live sources unchanged.
+2. Open **Remote Tapo → Enable for this session** and confirm your TapoSync master password. Sign in with the TP-Link ID used in the Tapo app and enter the app or email verification code if requested. Keep MFA enabled. This login is separate from the camera’s local RTSP account.
+3. Close other Tapo playback sessions. Select the remote camera, then choose a date in the camera’s timezone. The client queries the past week through today. Choose the matching destination and one completed H.264 clip up to five minutes within retention. Select **Download to Recordings**. Check the picture and sound with **Play**. The original remains on the SD card.
+4. Use **Disconnect** to end the connection. Remote Tapo is off by default. Authorization belongs to the local dashboard session and ends at sign-out, expiration or restart. No TP-Link password or session token is saved to the database. The feature opens no additional listener. Approved LAN browsers can access imported clips through Recordings but cannot access remote camera sessions.
+
+Transfers are manual and use the available connection speed. There is no automatic polling or outage catch-up. If the camera loses power or connectivity, refresh the date and retry when it is available. Leave 1 GiB above the archive reserve and at least 1 GiB in the Windows temporary location. The transfer limit is 256 MiB per clip. Working media is temporarily unencrypted and can remain in a TapoSync-SD- directory under the Windows temporary folder after a hard shutdown. Completed imports go through normal thumbnail generation, audio settings, optional archive encryption and retention. They are treated as events for the configured cloud policy and may be uploaded automatically.
+
+The build downloads pinned source files, trust roots and the MIT license from [Topo](https://github.com/filirnd/topo/tree/422c058f78d2d35bb59bc0cbd7dfb9998844819f), checks their SHA-256 hashes, and generates a reduced playback client locally. It does not install certificates system-wide. This is an unofficial client. Support can vary with the firmware, region and TP-Link service. The packaged app includes TOPO-LICENSE.txt. If preparing a source checkout manually, run the virtual environment’s Python on tools/prepare_remote.py before importing the API or running tests.
+
+## Import exported recordings
 
 * **Import one event**. Save an event from Tapo to your phone or computer. Use **Recordings → Import event**, choose the H.264 MP4 (up to 512 MB) and confirm its start time. TapoSync will copy it immediately. The server checks the configured retention period.
 * **Import a batch**. Place fully downloaded files into a dedicated folder the server can read. Change the camera source to **Export folder**, select the folder, enable watching, and save. MP4, MOV, MKV and TS inputs should include YYYY-MM-DD_HH-MM-SS in the filename. An embedded creation timestamp is the fallback and may be the time of export. Use original start times. Write to a temporary extension and rename after completion. Only the selected folder is watched, without recursion. A rejected file can be retried by correcting its name or modification time.
 * The bandwidth screen controls the rate of reads from that folder, including a reachable share. An hourly cap of zero pauses reads. Rates use decimal kbps. The server polls about every 15 seconds while idle. File transfer throttling does not affect the phone’s original Tapo download or guarantee packet-level WAN limits. Live RTSP sources do not use this cap.
-* **App access only** cannot detect a power loss at the remote site or automatically retrieve events after it. Check the camera in Tapo after an outage. Import available events before they are overwritten. A watched folder's status describes the folder connection only.
+* **Remote Tapo** cannot detect a power loss at the remote site or automatically retrieve events after it. Check the camera in Tapo after an outage. Import available events before they are overwritten. A watched folder's status describes the folder connection only.
 
 ## Google Drive sign-in
 
