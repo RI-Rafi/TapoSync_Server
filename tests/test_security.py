@@ -1,15 +1,20 @@
+import json
 import os
+import secrets
+import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 from cryptography.exceptions import InvalidTag
 from fastapi.testclient import TestClient
 
 from taposync.api import build
+from taposync.cloud import Cloud, Remote
 from taposync.engine import Engine
 from taposync.media import ffmpeg
 from taposync.security import private
-from taposync.store import Store
+from taposync.store import Store, reveal
 from tools.Recover import restore
 
 LOGIN = {"email": "owner@example.test", "password": "a testing passphrase only"}
@@ -68,6 +73,108 @@ def test_setup_session_and_origin(host):
     assert c.get("/api/state").status_code == 401
     assert c.post("/api/login", json=LOGIN).status_code == 401
     assert c.post("/api/login", json={**LOGIN, "password": NEW}).is_success
+
+
+def test_personal_drive_signin_and_restart(host, monkeypatch):
+    c, s = host
+    enroll(c)
+    client_id = "123456789-test.apps.googleusercontent.com"
+    secret = secrets.token_urlsafe(32)
+    refresh = secrets.token_urlsafe(32)
+    payload = {
+        "provider": "drive",
+        "driveClient": {
+            "client_id": client_id,
+            "client_secret": secret,
+            "token_url": "ignored",
+        },
+    }
+    commands = []
+    remotes = []
+
+    def authorize(cmd, **kwargs):
+        commands.append(cmd)
+        assert cmd[1:5] == ["authorize", "drive", "--drive-scope", "drive.file"]
+        assert secret not in str(cmd)
+        assert kwargs["env"]["RCLONE_DRIVE_CLIENT_ID"] == client_id
+        assert kwargs["env"]["RCLONE_DRIVE_CLIENT_SECRET"] == secret
+        return SimpleNamespace(stdout=json.dumps({"refresh_token": refresh}).encode())
+
+    def start(cmd, **kwargs):
+        assert secret not in str(cmd) and refresh not in str(cmd)
+        env = kwargs["env"]
+        assert env["RCLONE_CONFIG_BUCKET_CLIENT_ID"] == client_id
+        assert env["RCLONE_CONFIG_BUCKET_CLIENT_SECRET"] == secret
+        assert env["RCLONE_CONFIG_BUCKET_SCOPE"] == "drive.file"
+        assert json.loads(env["RCLONE_CONFIG_BUCKET_TOKEN"])["refresh_token"] == refresh
+        assert "RCLONE_CONFIG_BUCKET_TOKEN_URL" not in env
+        remotes.append(cmd)
+        return SimpleNamespace(poll=lambda: 0, wait=lambda **kw: 0)
+
+    monkeypatch.setattr(subprocess, "run", authorize)
+    monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setattr(Remote, "call", lambda *a, **kw: {"free": 10**10})
+    assert c.post("/api/link", json=payload).status_code == 401
+    assert not commands
+    result = c.post("/api/link", json={**payload, **CONFIRM})
+    assert result.is_success
+    blob = s.get("cloud:drive")
+    assert secret.encode() not in blob and refresh.encode() not in blob
+    assert json.loads(reveal(blob))["client_id"] == client_id
+    for text in (
+        result.text,
+        c.get("/api/state").text,
+        str(s.rows("SELECT * FROM audit")),
+    ):
+        assert secret not in text and refresh not in text and client_id not in text
+    assert c.post(
+        "/api/settings",
+        json={**s.settings.model_dump(), "provider": "drive", **CONFIRM},
+    ).is_success
+    reboot = Store(s.home)
+    worker = Cloud(reboot)
+    try:
+        worker.tick()
+        assert worker.state["status"] == "Connected"
+        assert len(commands) == 1 and len(remotes) == 2
+    finally:
+        worker.close()
+        reboot.db.close()
+
+
+def test_bad_drive_client_does_not_launch_browser(host, monkeypatch):
+    c, s = host
+    enroll(c)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: pytest.fail("Unexpected authorization")
+    )
+    for wrong in [
+        {},
+        {"client_id": "web.invalid", "client_secret": "dummy"},
+        {
+            "client_id": "demo.apps.googleusercontent.com",
+            "client_secret": "a\nb",
+        },
+    ]:
+        res = c.post(
+            "/api/link", json={**CONFIRM, "provider": "drive", "driveClient": wrong}
+        )
+        assert res.status_code == 400 and "Desktop" in res.text
+    assert not s.get("cloud:drive")
+
+
+def test_legacy_drive_client_still_supported(monkeypatch):
+    from taposync.api import CloudInput, credentials
+
+    def shared(cmd, **kwargs):
+        assert "RCLONE_DRIVE_CLIENT_ID" not in kwargs["env"]
+        assert "RCLONE_DRIVE_CLIENT_SECRET" not in kwargs["env"]
+        return SimpleNamespace(
+            stdout=json.dumps({"refresh_token": secrets.token_urlsafe()}).encode()
+        )
+
+    monkeypatch.setattr(subprocess, "run", shared)
+    assert set(credentials(CloudInput(provider="drive"))) == {"scope", "token"}
 
 
 def test_timeout_no_refresh_from_polling(host):

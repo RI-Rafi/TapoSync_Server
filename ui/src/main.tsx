@@ -903,12 +903,51 @@ function Storage({ st, save, cloud, go, edit }) {
     a = form(account, put),
     p = cfg.provider;
   const [busy, wait] = useState(false);
+  const [personal, setPersonal] = useState(true);
+  const [clientFile, setClientFile] = useState<File | null>(null);
+  const [clientError, setClientError] = useState("");
   const link = async () => {
     wait(true);
-    await save("link", { ...account, provider: p }, () =>
-      put({ user: "", password: "" }),
-    );
-    wait(false);
+    setClientError("");
+    try {
+      let driveClient;
+      if (p === "drive" && personal) {
+        try {
+          if (!clientFile || clientFile.size > 32768) throw Error();
+          const { client_id, client_secret } = JSON.parse(
+            await clientFile.text(),
+          ).installed;
+          if (
+            typeof client_id !== "string" ||
+            !client_id.endsWith(".apps.googleusercontent.com") ||
+            typeof client_secret !== "string" ||
+            !client_secret
+          )
+            throw Error();
+          driveClient = { client_id, client_secret };
+        } catch {
+          setClientError(
+            "Choose a valid Google Desktop app JSON file (up to 32 KB). Web and service account keys are unsupported.",
+          );
+          return;
+        }
+      }
+      await save(
+        "link",
+        p === "drive"
+          ? { provider: p, driveClient }
+          : { ...account, provider: p },
+        () => {
+          put({ user: "", password: "" });
+          setClientFile(null);
+        },
+        p === "drive"
+          ? "Confirm with your master password, then complete Google sign-in in the recorder’s browser within three minutes."
+          : undefined,
+      );
+    } finally {
+      wait(false);
+    }
   };
   return (
     <div className="split">
@@ -937,6 +976,9 @@ function Storage({ st, save, cloud, go, edit }) {
                   value={p}
                   onChange={(e) => {
                     const id = e.target.value;
+                    put({ user: "", password: "" });
+                    setClientFile(null);
+                    setClientError("");
                     set({
                       ...cfg,
                       provider: id,
@@ -954,7 +996,11 @@ function Storage({ st, save, cloud, go, edit }) {
               </Field>
               {p !== "none" && (
                 <>
-                  {!st.linked.includes(p) ? (
+                  {!st.local ? (
+                    <small>
+                      Connect and manage accounts on the recorder laptop.
+                    </small>
+                  ) : !st.linked.includes(p) ? (
                     <>
                       {p === "mega" ? (
                         <div className="two">
@@ -962,12 +1008,64 @@ function Storage({ st, save, cloud, go, edit }) {
                           {a.text("password", "Password", "", "password")}
                         </div>
                       ) : (
-                        <small>
-                          Authorize access to TapoSync files from the Windows
-                          recorder’s browser.
-                        </small>
+                        <>
+                          <Field name="Google sign-in">
+                            <select
+                              value={personal ? "personal" : "shared"}
+                              onChange={(e) => {
+                                setPersonal(e.target.value === "personal");
+                                setClientFile(null);
+                                setClientError("");
+                              }}
+                            >
+                              <option value="personal">
+                                Personal OAuth client
+                              </option>
+                              <option value="shared">
+                                Shared rclone client
+                              </option>
+                            </select>
+                          </Field>
+                          {personal ? (
+                            <>
+                              <Field name="Desktop OAuth client JSON">
+                                <input
+                                  type="file"
+                                  accept=".json,application/json"
+                                  onChange={(e) => {
+                                    setClientFile(e.target.files?.[0] ?? null);
+                                    setClientError("");
+                                  }}
+                                />
+                              </Field>
+                              <small>
+                                Create a Desktop app client in Google Cloud with
+                                Drive API enabled. Windows protects the saved
+                                credentials on this recorder. For continuous
+                                backups, use a production OAuth audience.
+                              </small>
+                              {clientError && (
+                                <div className="hint amber" role="alert">
+                                  {clientError}
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <small>
+                              Shared sign-in may hit Google’s rate limit. If you
+                              see 403 rate_limit_exceeded, choose Personal OAuth
+                              client.
+                            </small>
+                          )}
+                        </>
                       )}
-                      <button type="button" disabled={busy} onClick={link}>
+                      <button
+                        type="button"
+                        disabled={
+                          busy || (p === "drive" && personal && !clientFile)
+                        }
+                        onClick={link}
+                      >
                         <Link2 />
                         {busy ? "Checking account…" : "Connect " + providers[p]}
                       </button>
@@ -1164,7 +1262,10 @@ function App({ lock }) {
       </div>
     );
   const cs = st.cameras,
-    c = cs.find((c) => c.id === focus) || cs.find((c) => c.source !== "live") || cs[0],
+    c =
+      cs.find((c) => c.id === focus) ||
+      cs.find((c) => c.source !== "live") ||
+      cs[0],
     hour = new Date(st.now * 1000);
   const add = (
     <button className="primary" onClick={() => edit(modelDefaults)}>

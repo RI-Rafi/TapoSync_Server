@@ -43,6 +43,18 @@ Source control contains no runtime profile. Set up the server separately and rec
 * The bandwidth screen controls the rate of reads from that folder, including a reachable share. An hourly cap of zero pauses reads. Rates use decimal kbps. The server polls about every 15 seconds while idle. File transfer throttling does not affect the phone’s original Tapo download or guarantee packet-level WAN limits. Live RTSP sources do not use this cap.
 * **App access only** cannot detect a power loss at the remote site or automatically retrieve events after it. Check the camera in Tapo after an outage. Import available events before they are overwritten. A watched folder's status describes the folder connection only.
 
+## Google Drive sign-in
+
+If Google shows **403 rate_limit_exceeded** at sign-in, its limit applies to the OAuth application. Deleting the local dashboard login will not reset that limit. TapoSync defaults to a personal OAuth client for new Drive connections. The shared rclone client is still selectable. Existing linked accounts keep their configuration.
+
+1. In [Google Cloud](https://console.cloud.google.com/), create or select your own project and [enable Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com).
+2. Open **Google Auth Platform** and configure branding, audience and contact email. For personal Gmail use **External**. If testing, add your account as a test user. For continuous unattended operation, set **Audience → Publish app** before connecting. Google [expires external testing refresh tokens after seven days](https://developers.google.com/identity/protocols/oauth2#expiration) for Drive access. Publishing the OAuth consent screen does not publish your files.
+3. Go to [Clients](https://console.cloud.google.com/auth/clients), choose **Create client → Desktop app**, and download its JSON. Use the desktop type for the local browser callback. Keep this file private and outside the repository. Do not paste it into chat.
+4. On the recorder computer, run the tray app interactively. If the headless startup task is running, stop it first. In **Cloud backup → Google Drive → Personal OAuth client**, choose **Desktop OAuth client JSON**, click **Connect Google Drive**, confirm your TapoSync password and finish Google consent. Select **Save settings** and verify a new clip appears in Drive. Then return to your usual startup mode.
+5. If an account is already linked and works, leave it connected. To deliberately switch an existing client, select **No cloud**, save, wait for disconnection, then select **Google Drive** again without saving and choose **Unlink**. Unlinking removes credentials and backup tracking. Existing remote files remain, and the new client may be unable to manage them. Check free space and old backups manually.
+
+The dashboard reads the desktop client ID and secret locally. TapoSync requests only `drive.file`, uses the credentials for both consent and background refresh, and saves them with the token under Windows user protection after Drive verification. Protect the original JSON separately.
+
 ## Storage and backup
 
 The local recorder preserves the H.264 bitstream. AAC audio is copied when present and other audio is converted to AAC for playback. Segments begin at keyframes, so nominal 10, 30 or 60 second cuts vary. Start times use the Windows host clock. Each camera has its own year/month/day folders and timestamp-only MP4 and JPEG names. The three-day setting is a maximum age. Local and cloud storage rotate independently. Available recording time depends on the combined bitrate and usable space.

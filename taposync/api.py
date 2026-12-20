@@ -2,6 +2,8 @@ import asyncio
 import datetime as dt
 import ipaddress
 import json
+import os
+import re
 import secrets
 import subprocess
 import threading
@@ -34,14 +36,36 @@ class CloudInput(BaseModel):
     provider: Literal["drive", "mega"]
     user: str = ""
     password: str = ""
+    driveClient: dict | None = Field(default=None, repr=False)
+
+
+def drive_client(data):
+    if data is None:
+        return {}
+    client_id = data.get("client_id")
+    secret = data.get("client_secret")
+    if (
+        not isinstance(client_id, str)
+        or not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,220}\.apps\.googleusercontent\.com", client_id
+        )
+        or not isinstance(secret, str)
+        or not re.fullmatch(r"[!-~]{1,512}", secret)
+    ):
+        raise HTTPException(
+            400, "Choose the JSON downloaded for a Google Desktop app client."
+        )
+    # Do not accept endpoint overrides or other options from the downloaded file.
+    return {"client_id": client_id, "client_secret": secret}
 
 
 def credentials(data):
-    def run(*args, stdin=b""):
+    def run(*args, stdin=b"", env=None):
         return (
             subprocess.run(
                 [str(BASE / "bin" / "rclone.exe"), *args, "--config", ""],
                 input=stdin,
+                env=env,
                 capture_output=True,
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 timeout=180,
@@ -58,11 +82,20 @@ def credentials(data):
             "user": data.user,
             "pass": run("obscure", "-", stdin=data.password.encode()),
         }
-    raw = run("authorize", "drive", "--drive-scope", "drive.file")
+    client = drive_client(data.driveClient)
+    env = os.environ.copy()
+    for field in ("client_id", "client_secret"):
+        name = "RCLONE_DRIVE_" + field.upper()
+        env.pop(name, None)
+        if client:
+            env[name] = client[field]
+    # Keep client credentials out of the command line and global environment.
+    raw = run("authorize", "drive", "--drive-scope", "drive.file", env=env)
     token = json.loads(raw[raw.index("{") : raw.rindex("}") + 1])
     if "refresh_token" not in token:
         raise ValueError("No token")
-    return {"scope": "drive.file", "token": json.dumps(token)}
+    # Remote reads these fields as per-remote environment variables on every boot.
+    return {"scope": "drive.file", "token": json.dumps(token), **client}
 
 
 def build(engine: Engine, lan_host=""):
@@ -229,6 +262,13 @@ def build(engine: Engine, lan_host=""):
             finally:
                 b.close()
         except (OSError, ValueError, subprocess.SubprocessError, httpx.HTTPError):
+            if data.provider == "drive":
+                raise HTTPException(
+                    400,
+                    "Google Drive connection failed. Check that Drive API is enabled and your account is allowed by the OAuth audience."
+                    if data.driveClient is not None
+                    else "Google Drive connection failed. For a 403 sign-in rate limit, cancel and select Personal OAuth client.",
+                ) from None
             raise HTTPException(
                 400,
                 "Could not verify cloud access. Check credentials, authorization and network.",
