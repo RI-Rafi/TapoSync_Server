@@ -1,0 +1,266 @@
+import json
+import shutil
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Literal
+
+import win32crypt
+from pydantic import BaseModel, Field, field_validator
+
+GB = 10**9
+DAY = 86400
+SCHEDULE = [850] * 6 + [200] * 3 + [150] * 8 + [100] * 6 + [500]
+
+
+class Camera(BaseModel):
+    name: str = Field(min_length=1, max_length=48)
+    model: str = Field(default="C225", max_length=24)
+    source: Literal["live", "folder", "direct"] = "live"
+    enabled: bool = False
+    host: str = ""
+    stream: Literal["stream1", "stream2"] = "stream1"
+    folder: str = ""
+    audio: bool = True
+    seconds: Literal[10, 30, 60] = 30
+    days: int = Field(default=3, ge=1, le=3650)
+    mode: Literal["hybrid", "continuous", "motion", "off"] = "hybrid"
+    recent: int = Field(default=12, ge=1, le=720)
+    sensitivity: int = Field(default=50, ge=1, le=100)
+    schedule: list[int] = Field(default=SCHEDULE, min_length=24, max_length=24)
+    weekend: list[int] | None = Field(default=None, min_length=24, max_length=24)
+
+    @field_validator("schedule", "weekend")
+    @classmethod
+    def speeds(cls, v):
+        if v and any(x < 0 or x > 100000 for x in v):
+            raise ValueError("Invalid bandwidth")
+        return v
+
+    def speed(self, now):
+        t = time.localtime(now)
+        return (self.weekend if self.weekend and t.tm_wday >= 5 else self.schedule)[
+            t.tm_hour
+        ]
+
+    def needs_cloud(self, clip, now):
+        if self.mode == "off":
+            return False
+        age = now - clip["start"]
+        return age < self.days * DAY and (
+            self.mode == "continuous"
+            or bool(clip["motion"])
+            or (self.mode == "hybrid" and age < self.recent * 3600)
+        )
+
+
+class Settings(BaseModel):
+    archive: str
+    local_gb: float = Field(default=55, ge=1, le=100000)
+    reserve: float = Field(default=3, ge=0.1, le=10000)
+    provider: Literal["drive", "mega", "none"] = "none"
+    cloud_gb: float = Field(default=20, ge=0.5, le=100000)
+    cloud_reserve: float = Field(default=2, ge=0.1, le=1000)
+    purge: bool = False
+
+
+def protect(data):
+    return win32crypt.CryptProtectData(data, "TapoSync", None, None, None, 1)
+
+
+def reveal(data):
+    return win32crypt.CryptUnprotectData(data, None, None, None, 1)[1]
+
+
+def key_for(cid, start):
+    return (
+        cid + "/" + time.strftime("%Y/%m/%d/%Y-%m-%d_%H-%M-%S", time.localtime(start))
+    )
+
+
+class Store:
+    def __init__(self, home):
+        self.home = Path(home)
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.guard = threading.RLock()
+        self.cloud_guard = threading.RLock()
+        self.mutex = threading.RLock()
+        self.db = sqlite3.connect(
+            self.home / "catalog.sqlite", check_same_thread=False, timeout=20
+        )
+        self.db.row_factory = sqlite3.Row
+        with self.db as db:
+            db.executescript("""
+            PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=FULL;
+            CREATE TABLE IF NOT EXISTS config(k TEXT PRIMARY KEY,v);
+            CREATE TABLE IF NOT EXISTS cameras(id TEXT PRIMARY KEY,cfg TEXT,auth BLOB);
+            CREATE TABLE IF NOT EXISTS clips(
+              id INTEGER PRIMARY KEY,cam TEXT,start INTEGER,seconds REAL,path TEXT UNIQUE,
+              size INTEGER,motion INTEGER,pin INTEGER DEFAULT 0,local INTEGER DEFAULT 1,
+              UNIQUE(cam,start));
+            CREATE INDEX IF NOT EXISTS timeline ON clips(start);
+            CREATE TABLE IF NOT EXISTS copies(
+              clip INTEGER,provider TEXT,remote TEXT,identity TEXT,size INTEGER,
+              state TEXT,attempt INTEGER DEFAULT 0,retry INTEGER DEFAULT 0,
+              PRIMARY KEY(clip,provider));
+            CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,ts INTEGER,cam TEXT,kind TEXT,msg TEXT);
+            CREATE TABLE IF NOT EXISTS imported(cam TEXT,source TEXT,PRIMARY KEY(cam,source));
+            """)
+        if not self.get("installation"):
+            self.set("installation", uuid.uuid4().hex)
+            self.set(
+                "settings",
+                Settings(archive=str(self.home / "Recordings")).model_dump_json(),
+            )
+            self.save("camera-1", Camera(name="Camera 1", model="C225"))
+            self.save(
+                "camera-2", Camera(name="Camera 2", model="C210", source="direct")
+            )
+            self.claim(Path(self.settings.archive))
+        self.installation = self.get("installation")
+        self.settings = Settings.model_validate_json(self.get("settings"))
+
+    def rows(self, sql, params=()):
+        with self.mutex:
+            return [dict(r) for r in self.db.execute(sql, params)]
+
+    def run(self, sql, params=()):
+        with self.mutex, self.db:
+            return self.db.execute(sql, params).lastrowid
+
+    def get(self, key, default=None):
+        r = self.rows("SELECT v FROM config WHERE k=?", (key,))
+        return r[0]["v"] if r else default
+
+    def set(self, key, val):
+        self.run("INSERT OR REPLACE INTO config VALUES(?,?)", (key, val))
+        if key == "settings":
+            self.settings = Settings.model_validate_json(val)
+
+    def save(self, cid, cfg, auth=None):
+        self.run(
+            """INSERT INTO cameras VALUES(?,?,?) ON CONFLICT(id)
+        DO UPDATE SET cfg=excluded.cfg,auth=coalesce(excluded.auth,cameras.auth)""",
+            (
+                cid,
+                cfg.model_dump_json(),
+                protect(json.dumps(auth).encode()) if auth else None,
+            ),
+        )
+
+    def cameras(self):
+        return {
+            r["id"]: Camera.model_validate_json(r["cfg"])
+            for r in self.rows("SELECT * FROM cameras")
+        }
+
+    def credentials(self, cid):
+        val = self.rows("SELECT auth FROM cameras WHERE id=?", (cid,))[0]["auth"]
+        return json.loads(reveal(val)) if val else None
+
+    def log(self, kind, msg, cam=""):
+        self.run(
+            "INSERT INTO events(ts,cam,kind,msg) VALUES(?,?,?,?)",
+            (int(time.time()), cam, kind, msg),
+        )
+
+    def claim(self, root):
+        if (
+            not root.is_absolute()
+            or root.parent == root
+            or str(root).startswith("\\\\")
+        ):
+            raise ValueError("Choose a dedicated local folder, not the drive root.")
+        root.mkdir(parents=True, exist_ok=True)
+        token = root / ".taposync"
+        if not token.exists() and not any(root.iterdir()):
+            token.write_text(self.get("installation"))
+        if not token.is_file() or token.read_text() != self.get("installation"):
+            raise ValueError("Choose an empty folder or this installation’s archive.")
+
+    def root(self):
+        root = Path(self.settings.archive)
+        if (root / ".taposync").read_text() != self.installation:
+            raise OSError("Recording drive unavailable")
+        return root
+
+    def file(self, rel):
+        root = self.root().resolve()
+        dest = (root / rel).resolve()
+        if not dest.is_relative_to(root) or dest == root:
+            raise ValueError("Invalid archive path")
+        return dest
+
+    def storage(self):
+        try:
+            free = shutil.disk_usage(self.root()).free
+        except OSError:
+            free = -1
+        used = self.rows("SELECT coalesce(sum(size),0) AS n FROM clips WHERE local=1")[
+            0
+        ]["n"]
+        return used, free
+
+    def cleanup(self, now=None, incoming=0):
+        now = now or time.time()
+        cams = self.cameras()
+        with self.guard:
+            cfg = self.settings
+            used, free = self.storage()
+            if free < 0:
+                raise OSError("Drive missing")
+            target = min(cfg.local_gb * GB, free + used) - cfg.reserve * GB - incoming
+            oldest = min(c.days for c in cams.values()) * DAY
+            # Before expiry, evict cloud-verified or local-only clips first.
+            rows = self.rows(
+                """SELECT c.*,coalesce(p.state,'') as backup FROM clips c
+                LEFT JOIN copies p ON c.id=p.clip AND p.provider=?
+                WHERE local=1 AND pin=0 AND (start<=? OR ?) ORDER BY start""",
+                (cfg.provider, now - oldest, used > target),
+            )
+            pending = []
+            removed = 0
+
+            def discard(row):
+                nonlocal used, removed
+                path = self.file(row["path"])
+                if not path.name.endswith((".mp4", ".mp4.enc")):
+                    raise ValueError("Invalid clip")
+                try:
+                    path.unlink(missing_ok=True)
+                except PermissionError:
+                    return
+                self.run("UPDATE clips SET local=0 WHERE id=?", (row["id"],))
+                used -= row["size"]
+                removed += 1
+
+            for row in rows:
+                cam = cams[row["cam"]]
+                if used <= target and row["start"] + cam.days * DAY > now:
+                    continue
+                if (
+                    cfg.provider != "none"
+                    and cam.needs_cloud(row, now)
+                    and row["backup"] not in ("ok", "expired")
+                ):
+                    pending.append(row)
+                else:
+                    discard(row)
+            # Prefer continuing capture over losing all future footage in a long WAN outage.
+            lost = 0
+            for row in pending:
+                if used <= target:
+                    break
+                discard(row)
+                lost += 1
+            if lost:
+                self.log(
+                    "warning",
+                    f"Disk pressure evicted {lost} pending uploads. Check cloud access.",
+                )
+            if removed:
+                self.log("cleanup", f"Retired {removed} local recordings.")
+            return used <= target

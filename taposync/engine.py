@@ -1,0 +1,214 @@
+import datetime as dt
+import threading
+import time
+
+from .cloud import Cloud
+from .media import STAMP, finish, inbox, live
+from .store import DAY
+from .vault import thumbnail
+
+
+def spawn(fun, *args):
+    t = threading.Thread(target=fun, args=args, daemon=True)
+    t.start()
+    return t
+
+
+class Engine:
+    def __init__(self, store):
+        self.s = store
+        self.cloud = Cloud(store)
+        self.shutdown = threading.Event()
+        self.workers = {}
+        self.state = {}
+        self.threads = []
+        self.started = int(time.time())
+        self.errors = {}
+
+    def start(self):
+        previous = self.s.get("heartbeat")
+        if previous and self.started - previous > 15:
+            self.s.log(
+                "warning",
+                f"Recorder was offline for about {self.started - previous} seconds. Check recordings for gaps.",
+            )
+        self.s.log("system", "TapoSync started. Checking unfinished recordings.")
+        self.threads = [spawn(self.manage), spawn(self.cloud_loop)]
+
+    def stop(self):
+        self.shutdown.set()
+        for stop, _, _ in list(self.workers.values()):
+            stop.set()
+        deadline = time.time() + 15
+        for thread in self.threads + [t for _, t, _ in list(self.workers.values())]:
+            thread.join(max(0, deadline - time.time()))
+        self.cloud.close()
+
+    def camera_loop(self, cid, cfg, stop):
+        last = self.s.get("last:" + cid, 0)
+        self.state[cid] = {"status": "Connecting", "last": last}
+        delay = 2
+        offline = None
+
+        def report(status, **kwargs):
+            nonlocal last, delay, offline
+            self.state[cid] = {**self.state[cid], "status": status, **kwargs}
+            if "last" in kwargs:
+                if offline is not None:
+                    self.s.log(
+                        "recovery",
+                        f"Source recovered after {int(time.time() - offline)} seconds.",
+                        cid,
+                    )
+                    offline = None
+                delay = 2
+                if kwargs["last"] - last >= 5:
+                    last = kwargs["last"]
+                    self.s.set("last:" + cid, last)
+
+        while not self.shutdown.is_set() and not stop.is_set():
+            try:
+                self.s.root()
+                if cfg.source == "live":
+                    live(self.s, cid, cfg, stop, report)
+                    if not stop.is_set():
+                        raise OSError("Source closed")
+                elif cfg.source == "folder":
+                    inbox(self.s, cid, cfg, stop, report)
+                    stop.wait(15)
+                else:
+                    report("App access only")
+                    return
+            except Exception as e:  # noqa: BLE001 - supervisor logs the fault and retries the worker
+                if stop.is_set():
+                    break
+                if offline is None:
+                    offline = time.time()
+                    self.s.run(
+                        "UPDATE clips SET motion=2 WHERE cam=? AND motion=0 AND start+seconds>=?",
+                        (cid, int(offline) - 90),
+                    )
+                    self.s.log(
+                        "warning",
+                        f"Source interrupted ({type(e).__name__}). Check power, connection, credentials and disk. Retrying.",
+                        cid,
+                    )
+                report("Reconnecting", retry=int(time.time() + delay), speed=0)
+                stop.wait(delay)
+                delay = min(delay * 2, 60)
+
+    def recover(self):
+        root = self.s.root()
+        for cid in self.s.cameras():
+            for partial in (root / cid / "inbox").glob("*.upload"):
+                if partial.resolve().is_relative_to(root.resolve()):
+                    partial.unlink(missing_ok=True)
+                    self.s.log(
+                        "warning",
+                        "Manual upload interrupted. Import the export again.",
+                        cid,
+                    )
+            for path in (root / cid).glob("*/*/*/*.nut"):
+                if path.resolve().is_relative_to(root.resolve()):
+                    path.replace(path.with_suffix(".ready"))
+                    self.s.log(
+                        "recovery",
+                        "Recovering the unfinished segment from a previous run.",
+                        cid,
+                    )
+
+    def finalize(self):
+        cams = self.s.cameras()
+        root = self.s.root()
+        for cid, cfg in cams.items():
+            for path in (root / cid).glob("*/*/*/*.ready"):
+                if not path.resolve().is_relative_to(root.resolve()):
+                    continue
+                try:
+                    start = int(dt.datetime.strptime(path.stem, STAMP).timestamp())
+                    finish(self.s, cid, path, start, cfg)
+                except OSError as exc:
+                    if exc.errno in (28, 13, 2):
+                        raise
+                    self.quarantine(path, cid, exc)
+                except Exception as exc:  # noqa: BLE001 - isolate a bad clip without stopping capture
+                    self.quarantine(path, cid, exc)
+                if self.shutdown.is_set():
+                    return
+
+    def quarantine(self, path, cid, error):
+        path.replace(path.with_suffix(".damaged"))
+        self.s.log(
+            "warning",
+            f"Could not recover {path.stem} ({type(error).__name__}). Kept for inspection.",
+            cid,
+        )
+
+    def manage(self):
+        last = 0
+        first = True
+        while not self.shutdown.is_set():
+            try:
+                if first:
+                    self.recover()
+                    first = False
+                now = int(time.time())
+                cams = self.s.cameras()
+                for cid, cfg in cams.items():
+                    ident = cfg.model_dump_json(exclude={"schedule", "weekend"})
+                    if cid in self.workers:
+                        stop, worker, prev = self.workers[cid]
+                        if not worker.is_alive():
+                            del self.workers[cid]
+                            self.state.pop(cid, None)
+                        else:
+                            if ident != prev:
+                                stop.set()
+                            continue
+                    if cfg.enabled and cfg.source != "direct":
+                        stop = threading.Event()
+                        self.workers[cid] = (
+                            stop,
+                            spawn(self.camera_loop, cid, cfg, stop),
+                            ident,
+                        )
+                if now - last >= 10:
+                    self.s.set("heartbeat", now)
+                    self.s.cleanup(now)
+                    self.s.run("DELETE FROM events WHERE ts<?", (now - 60 * DAY,))
+                    for r in self.s.rows("""SELECT id,path FROM clips WHERE local=0 AND pin=0
+                       AND NOT EXISTS (SELECT 1 FROM copies WHERE clip=clips.id AND state='ok') LIMIT 100"""):
+                        thumbnail(self.s.file(r["path"])).unlink(missing_ok=True)
+                        self.s.run("DELETE FROM copies WHERE clip=?", (r["id"],))
+                        self.s.run("DELETE FROM clips WHERE id=?", (r["id"],))
+                    last = now
+                self.finalize()
+            except Exception as e:  # noqa: BLE001 - supervisor logs the fault and retries the worker
+                if time.time() - self.errors.get("disk", 0) > 60:
+                    self.s.log(
+                        "warning",
+                        f"Storage or worker unavailable ({type(e).__name__}). Retrying.",
+                    )
+                    self.errors["disk"] = time.time()
+            self.shutdown.wait(1)
+
+    def cloud_loop(self):
+        delay = 5
+        while not self.shutdown.is_set():
+            try:
+                wait = self.cloud.tick()
+                if delay > 5:
+                    self.s.log("recovery", "Cloud worker recovered.")
+                delay = 5
+            except Exception as e:  # noqa: BLE001 - supervisor logs the fault and retries the worker
+                self.cloud.state["status"] = "Retrying"
+                if self.cloud.backend and self.cloud.backend.process.poll() is not None:
+                    self.cloud.close()
+                if delay == 5:
+                    self.s.log(
+                        "warning",
+                        f"Cloud unavailable ({type(e).__name__}). Upload queue retained.",
+                    )
+                wait = delay
+                delay = min(delay * 2, 120)
+            self.shutdown.wait(wait)

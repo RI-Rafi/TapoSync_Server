@@ -1,0 +1,1452 @@
+import { useEffect, useState, useRef } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  LayoutGrid,
+  Cctv,
+  Film,
+  Activity,
+  Cloud,
+  HardDrive,
+  SlidersHorizontal,
+  ScrollText,
+  Plus,
+  ChevronRight,
+  ChevronDown,
+  ChevronLeft,
+  ArrowUpRight,
+  ArrowDownToLine,
+  Check,
+  X,
+  Menu,
+  Wifi,
+  Globe2,
+  CircleHelp,
+  Bell,
+  Play,
+  ShieldCheck,
+  Pin,
+  Clock3,
+  Lock,
+  CloudOff,
+  Link2,
+  CircleAlert,
+  CalendarDays,
+  Settings2,
+  Video,
+  Monitor,
+  Shield,
+  FolderOpen,
+  Pause,
+  RefreshCw,
+  Download,
+  ListVideo,
+  Save,
+  Radio,
+  History,
+  Network,
+  Camera,
+  Cpu,
+} from "lucide-react";
+import "@fontsource-variable/inter";
+import "@fontsource-variable/manrope";
+import CameraArt from "./CameraArt";
+import "./style.css";
+import { Security, Gate, useAutoLock, Confirm } from "./Security";
+
+const nav = [
+  ["Overview", LayoutGrid],
+  ["Cameras", Cctv],
+  ["Recordings", Film],
+  ["Bandwidth", Activity],
+  ["Cloud backup", Cloud],
+  ["Storage", HardDrive],
+  ["Activity log", ScrollText],
+  ["Host", Monitor],
+  ["Security", Shield],
+] as const;
+const providers = { drive: "Google Drive", mega: "MEGA", none: "No cloud" };
+const modes = {
+  hybrid: "Hybrid Continuous",
+  continuous: "Full backup",
+  motion: "Motion only",
+  off: "Local only",
+};
+const sources = {
+  live: "Local RTSP",
+  direct: "Remote Tapo",
+  folder: "Export folder",
+};
+const modelDefaults = {
+  name: "",
+  model: "C225",
+  host: "",
+  folder: "",
+  enabled: false,
+  source: "live",
+  stream: "stream1",
+  seconds: 30,
+  audio: true,
+  days: 3,
+  mode: "hybrid",
+  recent: 12,
+  sensitivity: 50,
+  schedule: [
+    850,
+    850,
+    850,
+    850,
+    850,
+    850,
+    200,
+    200,
+    200,
+    ...Array(8).fill(150),
+    ...Array(6).fill(100),
+    500,
+  ],
+};
+const bytes = (n) =>
+  n < 0
+    ? "Unavailable"
+    : n >= 1e9
+      ? (n / 1e9).toFixed(2) + " GB"
+      : n > 0
+        ? (n / 1e6).toFixed(1) + " MB"
+        : "0 GB";
+const when = (t) =>
+  new Date(t * 1000).toLocaleString("en-GB", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+const age = (t) =>
+  t >= 86400
+    ? Math.floor(t / 86400) + "d " + Math.floor((t / 3600) % 24) + "h"
+    : t >= 3600
+      ? Math.floor(t / 3600) + "h " + Math.floor((t / 60) % 60) + "m"
+      : t >= 60
+        ? Math.floor(t / 60) + "m"
+        : Math.max(0, t) + "s";
+const title = (c) => c.name + " " + c.model;
+async function api(url, body?) {
+  const res = await fetch(
+    "/api/" + url,
+    body === undefined
+      ? {}
+      : {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-TapoSync": "1" },
+          body: JSON.stringify(body),
+        },
+  );
+  const data = await res.json();
+  if (!res.ok)
+    throw Error(
+      Array.isArray(data.detail)
+        ? data.detail[0].loc.at(-1) + " · " + data.detail[0].msg
+        : data.detail || "Request failed",
+    );
+  return data;
+}
+function Modal({ name, onClose, children }) {
+  useEffect(() => {
+    const esc = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, []);
+  return (
+    <div
+      className="mask"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <section
+        className="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label={name}
+      >
+        <div className="row">
+          <h2>{name}</h2>
+          <button aria-label="Close" className="icon" onClick={onClose}>
+            <X />
+          </button>
+        </div>
+        {children}
+      </section>
+    </div>
+  );
+}
+function Field({ name, des = "", children }) {
+  return (
+    <label>
+      {name}
+      {children}
+      {des && <small>{des}</small>}
+    </label>
+  );
+}
+function Toggle({ name, v, set, desc = "" }) {
+  return (
+    <label className="row toggle">
+      <span>
+        {name}
+        {desc && <small>{desc}</small>}
+      </span>
+      <input
+        type="checkbox"
+        checked={!!v}
+        onChange={(e) => set(e.target.checked)}
+      />
+    </label>
+  );
+}
+function form(obj, put) {
+  const set = (k, v) => put((d) => ({ ...d, [k]: v }));
+  return {
+    text: (k, n, placeholder = "", type = "text") => (
+      <Field name={n}>
+        <input
+          type={type}
+          autoComplete="off"
+          value={obj[k] ?? ""}
+          placeholder={placeholder}
+          onChange={(e) =>
+            set(k, type === "number" ? +e.target.value : e.target.value)
+          }
+        />
+      </Field>
+    ),
+    select: (k, n, list) => (
+      <Field name={n}>
+        <select
+          value={obj[k]}
+          onChange={(e) =>
+            set(
+              k,
+              typeof obj[k] === "number" ? +e.target.value : e.target.value,
+            )
+          }
+        >
+          {Object.entries(list).map(([id, v]) => (
+            <option value={id} key={id}>
+              {String(v)}
+            </option>
+          ))}
+        </select>
+      </Field>
+    ),
+    toggle: (k, n, desc = "") => (
+      <Toggle name={n} desc={desc} v={obj[k]} set={(v) => set(k, v)} />
+    ),
+    set,
+  };
+}
+const note = (
+  <div className="hint">
+    <CircleHelp />
+    This firmware supports remote downloads inside the Tapo mobile app.
+    Automatic Windows access is unverified. To archive exported clips, choose
+    Export folder.
+  </div>
+);
+function CameraForm({ camera, close, save }) {
+  const [c, put] = useState({ ...camera });
+  const f = form(c, put);
+  return (
+    <Modal name={c.id ? "Camera settings" : "Add camera"} onClose={close}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          save(
+            "cameras/" + (c.id || "new"),
+            { ...c, enabled: c.source === "direct" ? false : c.enabled },
+            close,
+          );
+        }}
+      >
+        <div className="two">
+          {f.text("name", "Location", "Camera 1")}
+          {f.text("model", "Model", "C225")}
+        </div>
+        {f.select("source", "Recording source", sources)}
+        {c.source === "direct" ? (
+          note
+        ) : c.source === "live" ? (
+          <>
+            <div className="two">
+              {f.text("host", "Camera IPv4 address", "192.168.1.20")}
+              {f.select("stream", "Stream", {
+                stream1: "Main · original",
+                stream2: "Secondary",
+              })}
+            </div>
+            <div className="two">
+              {f.text("user", "Camera account", c.auth ? "Saved" : "Username")}
+              {f.text(
+                "password",
+                "Password",
+                c.auth ? "Saved" : "Password",
+                "password",
+              )}
+            </div>
+            <small>
+              Use the separate Camera Account under Advanced Settings in Tapo.
+              Leave both fields empty to keep saved credentials.
+            </small>
+          </>
+        ) : (
+          <>
+            {f.text("folder", "Folder on the recorder", "D:\\Tapo exports")}
+            <small>
+              Reads completed MP4, MKV, MOV or TS files. Include
+              YYYY-MM-DD_HH-MM-SS in each filename or embed a creation time.
+              Source files stay untouched.
+            </small>
+          </>
+        )}
+        {c.source !== "direct" &&
+          f.toggle(
+            "enabled",
+            c.source === "live" ? "Enable recording" : "Watch for new exports",
+          )}
+        <div className="two">
+          {f.text("days", "Retention target (days)")}
+          {c.source === "live" &&
+            f.select("seconds", "Segment length", {
+              10: "10 seconds",
+              30: "30 seconds",
+              60: "60 seconds",
+            })}
+        </div>
+        {f.toggle("audio", "Record audio")}
+        {f.select("mode", "Cloud mode", modes)}
+        {c.mode === "hybrid" && f.text("recent", "Keep all recent hours")}
+        {c.source === "live" && (
+          <Field name={"Motion sensitivity · " + c.sensitivity}>
+            <input
+              type="range"
+              min="1"
+              max="100"
+              value={c.sensitivity}
+              onChange={(e) => f.set("sensitivity", +e.target.value)}
+            />
+          </Field>
+        )}
+        <small>
+          Local and cloud copies use the same target. Either can rotate earlier
+          when its storage limit is reached.
+        </small>
+        <button className="primary">
+          <Check />
+          Save camera
+        </button>
+      </form>
+    </Modal>
+  );
+}
+function Graph({ camera, save, compact = false }) {
+  const [week, setWeek] = useState(false);
+  const [cur, setCur] = useState(new Date().getHours());
+  const [values, set] = useState(camera.schedule);
+  const [changed, dirty] = useState(false);
+  const [scale, setScale] = useState(
+    Math.max(1000, Math.ceil(Math.max(...values) / 500) * 500),
+  );
+  const ref = useRef(null),
+    active = useRef(-1);
+  const x = (i) => 36 + i * (768 / 23),
+    y = (n) => 13 + 127 * (1 - n / scale);
+  const line = values.map((n, i) => x(i) + "," + y(n)).join(" ");
+  function change(i, n) {
+    set((old) => old.map((v, k) => (k === i ? n : v)));
+    dirty(true);
+  }
+  function drag(e) {
+    if (active.current < 0) return;
+    const b = ref.current.getBoundingClientRect();
+    const v = ((140 - ((e.clientY - b.top) * 170) / b.height) * scale) / 127;
+    change(
+      active.current,
+      Math.round(Math.min(scale, Math.max(0, v)) / 10) * 10,
+    );
+  }
+  function apply() {
+    save(
+      "cameras/" + camera.id,
+      { ...camera, [week ? "weekend" : "schedule"]: values },
+      () => dirty(false),
+    );
+  }
+  const gb = values.reduce((a, b) => a + b, 0) * 0.00045;
+  return (
+    <>
+      <div className="row graphbar">
+        <div className="inline">
+          <span className="legend" />
+          Download limit <span className="muted">kbps</span>
+        </div>
+        {!compact && (
+          <div className="tabs">
+            {["Daily", "Weekend"].map((n, i) => (
+              <button
+                key={n}
+                className={!!i === week ? "active" : ""}
+                onClick={() => {
+                  if (changed && !confirm("Discard unsaved changes?")) return;
+                  setWeek(!!i);
+                  set(i ? camera.weekend || camera.schedule : camera.schedule);
+                  dirty(false);
+                }}
+              >
+                {n}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="inline point">
+          <strong>{String(cur).padStart(2, "0")}:00</strong>
+          <input
+            type="number"
+            aria-label="Hourly cap"
+            min={0}
+            max={100000}
+            value={values[cur]}
+            onChange={(e) => {
+              let n = Math.min(
+                100000,
+                Math.max(0, Math.round(+e.target.value)),
+              );
+              change(cur, n);
+              if (n > scale) setScale(Math.ceil(n / 500) * 500);
+            }}
+          />{" "}
+          kbps
+        </div>
+      </div>
+      <div className="graphwrap">
+        <svg
+          ref={ref}
+          className="graph"
+          viewBox="0 0 820 170"
+          preserveAspectRatio="none"
+          onPointerDown={(e) => {
+            const b = ref.current.getBoundingClientRect();
+            active.current = Math.min(
+              23,
+              Math.max(
+                0,
+                Math.round(
+                  ((((e.clientX - b.left) * 820) / b.width - 36) * 23) / 768,
+                ),
+              ),
+            );
+            setCur(active.current);
+            e.currentTarget.setPointerCapture(e.pointerId);
+            drag(e);
+          }}
+          onPointerMove={drag}
+          onLostPointerCapture={() => (active.current = -1)}
+        >
+          <defs>
+            <linearGradient id="mint" x2="0" y2="1">
+              <stop stopColor="#48e6b0" stopOpacity=".22" />
+              <stop offset="1" stopColor="#48e6b0" stopOpacity=".012" />
+            </linearGradient>
+          </defs>
+          {[0, 1, 2, 3, 4].map((i) => (
+            <line
+              key={i}
+              x1="36"
+              x2="804"
+              y1={y((i * scale) / 4)}
+              y2={y((i * scale) / 4)}
+              stroke="#30363e"
+              strokeDasharray="4 4"
+            />
+          ))}
+          <polygon points={"36,140 " + line + " 804,140"} fill="url(#mint)" />
+          <polyline
+            points={line}
+            fill="none"
+            stroke="var(--green)"
+            strokeWidth={2}
+            vectorEffect="non-scaling-stroke"
+          />
+          <line
+            x1={x(cur)}
+            x2={x(cur)}
+            y1="9"
+            y2="140"
+            stroke="#85929f"
+            strokeDasharray="3 4"
+          />
+        </svg>
+        {[0, 1, 2, 3, 4].map((i) => (
+          <span
+            key={i}
+            className="gy"
+            style={{ top: y((i * scale) / 4) / 1.7 + "%" }}
+          >
+            {Math.round((i * scale) / 4)}
+          </span>
+        ))}
+        {values.map((v, i) => (
+          <div key={i}>
+            <i
+              className={"dot " + (cur === i ? "sel" : "")}
+              style={{ left: x(i) / 8.2 + "%", top: y(v) / 1.7 + "%" }}
+            />
+            {(i % 3 === 0 || i === 23) && (
+              <span
+                className={i === 21 ? "gx penult" : "gx"}
+                style={{ left: x(i) / 8.2 + "%" }}
+              >
+                {String(i).padStart(2, "0")}:00
+              </span>
+            )}
+          </div>
+        ))}
+      </div>
+      <div className="row graphbottom">
+        <span>
+          Daily capacity <b>{gb.toFixed(2)} GB</b>
+        </span>
+        {changed ? (
+          <button className="primary small" onClick={apply}>
+            <Save /> Save limits
+          </button>
+        ) : (
+          <span className="muted">
+            {compact ? "Drag points to edit" : "Zero pauses imports"}
+          </span>
+        )}
+      </div>
+      {!compact && (
+        <>
+          <div className="hours">
+            {values.map((v, i) => (
+              <button
+                key={i}
+                onClick={() => setCur(i)}
+                className={cur === i ? "active" : ""}
+              >
+                <small>{String(i).padStart(2, "0")}:00</small>
+                {v}
+              </button>
+            ))}
+          </div>
+          <div className="hint">
+            <CircleHelp />
+            Each point sets a maximum for one hour on the recorder clock. Daily
+            settings apply every day until a separate weekend schedule is saved.
+            The graph limits reads from the export folder. It cannot limit Tapo
+            app downloads or a live stream.
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+function Card({ c, edit, play }) {
+  const ready = ["Recording", "Idle", "Importing"].includes(c.status);
+  return (
+    <section className={"camera " + (ready ? "ok" : "")}>
+      <div className="picture">
+        {c.latest ? (
+          <button
+            aria-label="Play last recording"
+            className="poster"
+            onClick={() => play({ id: c.latest })}
+          >
+            <img src={"/api/media/" + c.latest + "/thumb"} />
+            <Play />
+          </button>
+        ) : (
+          <CameraArt round={c.model === "C210"} uid={c.id} />
+        )}
+        <div className="info">
+          <div
+            className={
+              "pill " +
+              (ready ? "green" : c.status === "Reconnecting" ? "amber" : "")
+            }
+          >
+            <i />
+            {c.status}
+          </div>
+          <h2>{c.name}</h2>
+          <div className="muted model">Tapo {c.model}</div>
+          <div className="inline source">
+            {c.source === "live" ? (
+              <Wifi />
+            ) : c.source === "direct" ? (
+              <Globe2 />
+            ) : (
+              <FolderOpen />
+            )}
+            {sources[c.source]}
+          </div>
+        </div>
+      </div>
+      <div className="row foot">
+        <span className="inline">
+          {c.source === "live" ? <Video /> : <History />}
+          {c.source === "live"
+            ? "Continuous · " + c.seconds + "s"
+            : "Event recordings"}
+        </span>
+        <button className="ghost" onClick={() => edit(c)}>
+          <Settings2 />
+          {c.auth || c.folder ? "Configure" : "Set up"}
+        </button>
+      </div>
+    </section>
+  );
+}
+function Usage({ st, go }) {
+  const s = st.settings,
+    p = s.provider,
+    linked = p !== "none" && st.linked.includes(p);
+  return (
+    <section className="usage panel">
+      <div className="row">
+        <h2>Storage</h2>
+        <button
+          className="icon"
+          aria-label="Storage settings"
+          onClick={() => go(5)}
+        >
+          <ArrowUpRight />
+        </button>
+      </div>
+      {["Local disk", linked ? providers[p] : "Cloud backup"].map((n, i) => {
+        let used = i ? st.cloud.used || 0 : st.used,
+          limit = i ? s.cloud_gb : s.local_gb;
+        return (
+          <div key={n} className="usageblock">
+            <div className="inline">
+              <span className={"sq " + (i ? "blue" : "")}>
+                {i ? <Cloud /> : <HardDrive />}
+              </span>
+              <div>
+                <h3>{n}</h3>
+                <small>
+                  {i
+                    ? st.cloud.status +
+                      (st.cloud.queue ? " · " + st.cloud.queue + " queued" : "")
+                    : st.free < 0
+                      ? "Drive unavailable"
+                      : s.reserve + " GB reserved"}
+                </small>
+              </div>
+            </div>
+            {i && !linked ? (
+              <button className="outline" onClick={() => go(4)}>
+                <Link2 />
+                Connect cloud
+              </button>
+            ) : (
+              <>
+                <div className="row number">
+                  <span>
+                    <b>{bytes(used)}</b> / {limit} GB
+                  </span>
+                  <span>{Math.round((used * 100) / 1e9 / limit)}%</span>
+                </div>
+                <div className="track">
+                  <i
+                    style={{
+                      width: Math.min(100, (used * 100) / 1e9 / limit) + "%",
+                    }}
+                  />
+                </div>
+              </>
+            )}
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+function Events({ st, short = false }) {
+  return (
+    <div>
+      {st.events.slice(0, short ? 4 : 80).map((e) => (
+        <div className="event" key={e.id}>
+          <span className={"sq " + (e.kind === "warning" ? "amber" : "")}>
+            {e.kind === "warning" ? <CircleAlert /> : <Activity />}
+          </span>
+          <div>
+            <b>{st.cameras.find((c) => c.id === e.cam)?.name || "System"}</b>{" "}
+            <span className="muted">{e.msg}</span>
+          </div>
+          <small>{when(e.ts)}</small>
+        </div>
+      ))}
+    </div>
+  );
+}
+function ImportEvent({ cameras, close, done }) {
+  const options = [...cameras].sort(
+    (a, b) => Number(a.source === "live") - Number(b.source === "live"),
+  );
+  const [cam, set] = useState(options[0].id),
+    [file, choose] = useState(null),
+    [start, stamp] = useState(""),
+    [busy, wait] = useState(false),
+    [error, fail] = useState("");
+  async function submit(e) {
+    e.preventDefault();
+    wait(true);
+    fail("");
+    try {
+      const t = Math.round(new Date(start).getTime() / 1000);
+      const res = await fetch("/api/import/" + cam + "?start=" + t, {
+        method: "POST",
+        headers: { "X-TapoSync": "1", "Content-Type": "video/mp4" },
+        body: file,
+      });
+      if (!res.ok) throw Error((await res.json()).detail);
+      done();
+    } catch (e) {
+      fail(e.message);
+    } finally {
+      wait(false);
+    }
+  }
+  function pick(f) {
+    choose(f);
+    const m = f?.name.match(
+      /(20\d\d)[_ -]?(\d\d)[_ -]?(\d\d)[_ T-]?(\d\d)[_.-]?(\d\d)[_.-]?(\d\d)/,
+    );
+    stamp(
+      m
+        ? m[1] + "-" + m[2] + "-" + m[3] + "T" + m[4] + ":" + m[5] + ":" + m[6]
+        : "",
+    );
+  }
+  return (
+    <Modal name="Import event" onClose={close}>
+      <form onSubmit={submit}>
+        <small>
+          Download the SD event in the Tapo app and save it to your device.
+          Select that MP4 here to archive it with its original start time.
+        </small>
+        <Field name="Camera">
+          <select value={cam} onChange={(e) => set(e.target.value)}>
+            {options.map((c) => (
+              <option key={c.id} value={c.id}>
+                {title(c)}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field name="Tapo export · up to 512 MB">
+          <input
+            required
+            type="file"
+            accept=".mp4,video/mp4"
+            onChange={(e) => pick(e.target.files[0])}
+          />
+        </Field>
+        <Field name="Recording start · device local time">
+          <input
+            required
+            type="datetime-local"
+            step="1"
+            value={start}
+            onChange={(e) => stamp(e.target.value)}
+          />
+        </Field>
+        <small>
+          Manual imports transfer immediately. The hourly schedule applies to
+          watched folders only.
+        </small>
+        {error && <div className="hint amber">{error}</div>}
+        <button className="primary" disabled={!file || busy}>
+          <ArrowDownToLine />
+          {busy ? "Importing…" : "Import recording"}
+        </button>
+      </form>
+    </Modal>
+  );
+}
+function Archive({ st, save, play }) {
+  const [cam, set] = useState(""),
+    [day, date] = useState(""),
+    [kind, filter] = useState(""),
+    [rows, list] = useState([]),
+    [pages, change] = useState([]);
+  const query = new URLSearchParams({
+    cam,
+    day,
+    kind,
+    before: pages.at(-1) || "0",
+    tie: pages.at(-2) || "0",
+  }).toString();
+  function refresh() {
+    api("clips?" + query).then(list);
+  }
+  useEffect(() => {
+    refresh();
+    const t = setInterval(refresh, 6000);
+    return () => clearInterval(t);
+  }, [query]);
+  return (
+    <>
+      <div className="filters">
+        <select
+          aria-label="Camera"
+          value={cam}
+          onChange={(e) => {
+            set(e.target.value);
+            change([]);
+          }}
+        >
+          <option value="">All cameras</option>
+          {st.cameras.map((c) => (
+            <option key={c.id} value={c.id}>
+              {title(c)}
+            </option>
+          ))}
+        </select>
+        <input
+          type="date"
+          aria-label="Date"
+          value={day}
+          onChange={(e) => {
+            date(e.target.value);
+            change([]);
+          }}
+        />
+        <select
+          value={kind}
+          aria-label="Filter"
+          onChange={(e) => {
+            filter(e.target.value);
+            change([]);
+          }}
+        >
+          <option value="">All recordings</option>
+          <option value="motion">Motion events</option>
+          <option value="pin">Protected</option>
+        </select>
+      </div>
+      {!rows.length && (
+        <section className="empty">
+          <Film />
+          <h2>No recordings here</h2>Finished clips appear here once recording
+          or import starts.
+        </section>
+      )}
+      <div className="clips">
+        {rows.map((r) => (
+          <section key={r.id}>
+            <button
+              className="preview"
+              disabled={!r.local}
+              onClick={() => play(r)}
+            >
+              <img src={"/api/media/" + r.id + "/thumb"} />
+              <span>{r.local ? <Play /> : "Cloud only"}</span>
+            </button>
+            <div className="row details">
+              <div>
+                <h3>{when(r.start)}</h3>
+                <small>
+                  {st.cameras.find((c) => c.id === r.cam)?.name} ·{" "}
+                  {Math.round(r.seconds)}s {r.motion ? " · Motion" : ""}
+                  {r.backup === "ok" ? " · Backed up" : ""}
+                </small>
+              </div>
+              <button
+                title={r.pin ? "Unprotect" : "Protect from cleanup"}
+                className={"icon " + (r.pin ? "active" : "")}
+                onClick={() => save("pin/" + r.id, {}, refresh)}
+              >
+                <Pin />
+              </button>
+            </div>
+          </section>
+        ))}
+      </div>
+      <div className="row">
+        <button
+          disabled={!pages.length}
+          onClick={() => change(pages.slice(0, -2))}
+        >
+          <ChevronLeft />
+          Newer
+        </button>
+        <button
+          disabled={rows.length < 96}
+          onClick={() => change([...pages, rows.at(-1).id, rows.at(-1).start])}
+        >
+          Older
+          <ChevronRight />
+        </button>
+      </div>
+    </>
+  );
+}
+function Storage({ st, save, cloud, go, edit }) {
+  const [cfg, set] = useState(st.settings),
+    [account, put] = useState({ user: "", password: "" });
+  const f = form(cfg, set),
+    a = form(account, put),
+    p = cfg.provider;
+  const [busy, wait] = useState(false);
+  const link = async () => {
+    wait(true);
+    await save("link", { ...account, provider: p }, () =>
+      put({ user: "", password: "" }),
+    );
+    wait(false);
+  };
+  return (
+    <div className="split">
+      <section className="panel">
+        <h2>{cloud ? "Cloud destination" : "Local archive"}</h2>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (
+              (!cfg.purge ||
+                st.settings.purge ||
+                confirm(
+                  "Permanently delete eligible, unprotected TapoSync cloud clips as they expire or storage fills?",
+                )) &&
+              confirm(
+                "Apply storage limits? Oldest unprotected clips can be removed when limits are reached.",
+              )
+            )
+              save("settings", cfg);
+          }}
+        >
+          {cloud ? (
+            <>
+              <Field name="Active provider">
+                <select
+                  value={p}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    set({
+                      ...cfg,
+                      provider: id,
+                      cloud_gb: id === "drive" ? 15 : 20,
+                      purge: false,
+                    });
+                  }}
+                >
+                  {Object.keys(providers).map((k) => (
+                    <option key={k} value={k}>
+                      {providers[k]}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              {p !== "none" && (
+                <>
+                  {!st.linked.includes(p) ? (
+                    <>
+                      {p === "mega" ? (
+                        <div className="two">
+                          {a.text("user", "MEGA email", "", "email")}
+                          {a.text("password", "Password", "", "password")}
+                        </div>
+                      ) : (
+                        <small>
+                          Authorize access to TapoSync files from the Windows
+                          recorder’s browser.
+                        </small>
+                      )}
+                      <button type="button" disabled={busy} onClick={link}>
+                        <Link2 />
+                        {busy ? "Checking account…" : "Connect " + providers[p]}
+                      </button>
+                    </>
+                  ) : (
+                    <div className="row">
+                      <span className="inline green">
+                        <Check />
+                        Account linked
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (
+                            confirm(
+                              "Remove saved credentials and cloud tracking? Existing cloud files will stay in your account.",
+                            )
+                          )
+                            save("unlink/" + p, {});
+                        }}
+                      >
+                        Unlink
+                      </button>
+                    </div>
+                  )}
+                  <div className="two">
+                    {f.text("cloud_gb", "Cloud limit (GB)", "", "number")}
+                    {f.text("cloud_reserve", "Reserve (GB)", "", "number")}
+                  </div>
+                  {f.toggle(
+                    "purge",
+                    "Automatic cloud cleanup",
+                    "Permanently remove expired or oldest eligible TapoSync files. Unrelated files are never targeted.",
+                  )}
+                </>
+              )}
+              <small>
+                Uploads pause at the limit if cleanup is off. One account is
+                active at a time. Switching providers leaves other copies
+                untouched.
+              </small>
+            </>
+          ) : (
+            <>
+              {f.text("archive", "Recording folder on server")}
+              <div className="two">
+                {f.text("local_gb", "Allocation (GB)", "", "number")}
+                {f.text("reserve", "Reserve (GB)", "", "number")}
+              </div>
+              <div className="hint">
+                <ShieldCheck />
+                Choose an empty folder before first capture. The recorder checks
+                the drive identity on reconnect and rotates the oldest
+                unprotected clips first. Files awaiting backup are last to be
+                removed under disk pressure.
+              </div>
+            </>
+          )}
+          <button className="primary">
+            <Save />
+            Save settings
+          </button>
+        </form>
+      </section>
+      <div className="stack">
+        <Usage st={st} go={go} />
+        <section className="panel">
+          <h2>Camera policies</h2>
+          {cloud && st.cloud.last > 0 && (
+            <small>Last verified upload · {when(st.cloud.last)}</small>
+          )}
+          {st.cameras.map((c) => (
+            <button key={c.id} className="policy" onClick={() => edit(c)}>
+              <span>
+                {title(c)}
+                <small>
+                  {cloud ? modes[c.mode] + " · " : ""}
+                  {c.days} days
+                  {cloud && c.mode === "hybrid"
+                    ? " · " + c.recent + "h continuous"
+                    : ""}
+                </small>
+              </span>
+              <ChevronRight />
+            </button>
+          ))}
+          <small>
+            Hybrid keeps all recent footage, then prioritizes motion and
+            adjacent clips. Storage limits may shorten either history.
+          </small>
+        </section>
+      </div>
+    </div>
+  );
+}
+function Host({ st }) {
+  return (
+    <div className="split">
+      <section className="panel">
+        <h2>Recorder</h2>
+        {Object.entries({
+          Status: "Running",
+          Uptime: age(st.now - st.started),
+          Archive: st.settings.archive,
+          "Disk free": bytes(st.free),
+          Application: "TapoSync 0.2.0",
+        }).map(([k, v]) => (
+          <div key={k} className="policy">
+            <b>{k}</b>
+            <span>{String(v)}</span>
+          </div>
+        ))}
+      </section>
+      <section className="panel stack">
+        <h2>Private network</h2>
+        <p>
+          LAN access is disabled by default. Open Security to see active ports,
+          review login attempts and manage approved browsers.
+        </p>
+      </section>
+    </div>
+  );
+}
+function App({ lock }) {
+  const [st, set] = useState(null),
+    [page, view] = useState(0),
+    [menu, toggle] = useState(false),
+    [modal, edit] = useState(null),
+    [clip, play] = useState(null);
+  const [importing, setImport] = useState(false);
+  const [msg, toast] = useState(""),
+    [down, offline] = useState(false),
+    [request, ask] = useState(null),
+    [focus, select] = useState("");
+  const [seen, read] = useState(Number(localStorage.lastSeen) || 0);
+  const timer = useRef(null);
+  const tell = (m) => {
+    toast(m);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => toast(""), 5500);
+  };
+  const refresh = async () => {
+    try {
+      const data = await api("state");
+      set(data);
+      offline(false);
+    } catch (e) {
+      if (e.message === "Sign in again.") lock();
+      else offline(true);
+    }
+  };
+  useEffect(() => {
+    refresh();
+    let t = setInterval(refresh, 4000);
+    return () => clearInterval(t);
+  }, []);
+  useAutoLock(api, st?.idle, lock);
+  const signOut = () => {
+    lock();
+    api("logout", {}).catch(() => {});
+  };
+  const save = async (url, data, done?, message?) => {
+    if (!st.local && !url.startsWith("pin/") && url !== "security/password") {
+      tell("Open this setting on the recorder laptop.");
+      return;
+    }
+    const confirmed = await new Promise((resolve) =>
+      ask({ url, data, message, resolve }),
+    );
+    if (confirmed) {
+      await refresh();
+      done?.();
+    }
+  };
+  const closeRequest = (ok) => {
+    request.resolve(ok);
+    ask(null);
+  };
+  const go = (i) => {
+    view(i);
+    toggle(false);
+    window.scrollTo(0, 0);
+    if (i === 6) {
+      const last = st.events[0]?.id || 0;
+      localStorage.lastSeen = last;
+      read(last);
+    }
+  };
+  const message = msg && <div className="toast">{msg}</div>;
+  if (!st)
+    return (
+      <div className="empty">
+        {down ? "Recorder unavailable. Retrying…" : "Connecting to TapoSync…"}
+      </div>
+    );
+  const cs = st.cameras,
+    c = cs.find((c) => c.id === focus) || cs.find((c) => c.source !== "live") || cs[0],
+    hour = new Date(st.now * 1000);
+  const add = (
+    <button className="primary" onClick={() => edit(modelDefaults)}>
+      <Plus />
+      Add camera
+    </button>
+  );
+  const online = cs.filter((c) => c.status === "Recording").length;
+  return (
+    <>
+      <aside className={menu ? "open" : ""}>
+        <div className="brand">
+          <img src="/icon.svg" />
+          TapoSync
+        </div>
+        {nav.map(([label, Icon], i) => (
+          <div key={label}>
+            {(i === 0 || i === 4) && (
+              <div className="group">{i ? "System" : "Workspace"}</div>
+            )}
+            <button
+              onClick={() => go(i)}
+              className={"nav " + (page === i ? "active" : "")}
+            >
+              <Icon />
+              {label}
+              {i === 1 && <span className="count">{cs.length}</span>}
+            </button>
+          </div>
+        ))}
+        <div className="spacer" />
+        <button className="server" onClick={() => go(7)}>
+          <div className="servericon">
+            <Cpu />
+            <i />
+          </div>
+          <span>
+            Windows host
+            <small>
+              {down ? "Disconnected" : "Running · " + age(st.now - st.started)}
+            </small>
+          </span>
+          <ChevronRight />
+        </button>
+      </aside>
+      {menu && <div className="scrim" onClick={() => toggle(false)} />}
+      <main>
+        <div className="top row">
+          <button className="icon mobile" onClick={() => toggle(true)}>
+            <Menu />
+          </button>
+          <span className="inline">
+            <i className={"status " + (down ? "warn" : "")} />
+            {down ? "Host disconnected" : "Recorder running"}
+          </span>
+          <div className="inline">
+            <button
+              className="ghost lockNow"
+              onClick={signOut}
+              aria-label="Lock dashboard"
+            >
+              <Lock />
+              Lock
+            </button>
+            <span className="date inline">
+              <CalendarDays />
+              {hour.toLocaleDateString("en-GB", {
+                weekday: "short",
+                day: "numeric",
+                month: "short",
+                year: "numeric",
+              })}
+            </span>
+            <button
+              className="icon bell"
+              title="Activity log"
+              onClick={() => go(6)}
+            >
+              <Bell />
+              {st.events.some((e) => e.id > seen && e.kind === "warning") && (
+                <i />
+              )}
+            </button>
+          </div>
+        </div>
+        <div className="content">
+          <div className="row heading">
+            <div>
+              <h1>{nav[page][0]}</h1>
+              <p>
+                {
+                  [
+                    cs.length +
+                      " cameras · " +
+                      online +
+                      " recording · " +
+                      cs.reduce((s, c) => s + c.total, 0).toLocaleString() +
+                      " local clips",
+                    "Configure sources, audio and retention.",
+                    "Browse, play and protect footage.",
+                    "Set the hourly transfer limit for each camera.",
+                    "Choose one destination for off-site copies.",
+                    "Manage recording space on this Windows host.",
+                    "Recent connectivity, recording and storage events.",
+                    "Recorder health and storage.",
+                    "Manage sign-in, trusted browsers and recording privacy.",
+                  ][page]
+                }
+              </p>
+            </div>
+            {page < 2 && add}
+            {page === 2 && (
+              <button className="primary" onClick={() => setImport(true)}>
+                <ArrowDownToLine />
+                Import event
+              </button>
+            )}
+          </div>
+          {st.free < 0 && (
+            <div className="hint amber">
+              <CircleAlert />
+              Archive unavailable. Reconnect the original recording drive.
+            </div>
+          )}
+          {page < 2 && (
+            <div className="two cards">
+              {cs.map((c) => (
+                <Card key={c.id} c={c} edit={edit} play={play} />
+              ))}
+            </div>
+          )}
+          {page === 0 && (
+            <>
+              <div className="split">
+                <section className="panel chart">
+                  <div className="row">
+                    <h2>Bandwidth schedule</h2>
+                    <button className="ghost" onClick={() => go(3)}>
+                      {c.name}
+                      <ArrowUpRight />
+                    </button>
+                  </div>
+                  <Graph camera={c} save={save} compact />
+                  <small className="caption">
+                    {c.source === "folder"
+                      ? "Export folder · " + c.status
+                      : "Schedule inactive until an export folder is enabled"}
+                  </small>
+                </section>
+                <Usage st={st} go={go} />
+              </div>
+              <section className="panel">
+                <div className="row">
+                  <h2>Recent activity</h2>
+                  <button className="ghost" onClick={() => go(6)}>
+                    View log <ChevronRight />
+                  </button>
+                </div>
+                <Events st={st} short />
+              </section>
+            </>
+          )}
+          {page === 1 && (
+            <section className="panel">
+              <h2>Sources</h2>
+              {cs.map((c) => (
+                <div className="policy" key={c.id}>
+                  <span>
+                    {title(c)}
+                    <small>
+                      {c.last
+                        ? "Last source contact · " + when(c.last)
+                        : "No source contact yet"}
+                    </small>
+                    <small>
+                      {c.oldest
+                        ? "Oldest local clip · " + when(c.oldest)
+                        : "No local history"}
+                    </small>
+                  </span>
+                  <span>
+                    {c.total} clips · {bytes(c.size)}
+                  </span>
+                </div>
+              ))}
+              {note}
+            </section>
+          )}
+          {importing && (
+            <ImportEvent
+              cameras={cs}
+              close={() => setImport(false)}
+              done={() => {
+                setImport(false);
+                refresh();
+                tell("Event imported");
+              }}
+            />
+          )}
+          {page === 2 && (
+            <Archive key={String(importing)} st={st} save={save} play={play} />
+          )}
+          {page === 3 && (
+            <section className="panel chart expanded">
+              <div className="row">
+                <h2>Download limits</h2>
+                <select
+                  aria-label="Camera"
+                  value={c.id}
+                  onChange={(e) => select(e.target.value)}
+                >
+                  {cs.map((c) => (
+                    <option value={c.id} key={c.id}>
+                      {title(c)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <Graph key={c.id} camera={c} save={save} />
+              <div className="policy">
+                <span>
+                  {c.status} · {bytes(c.daily)} in the last 24h
+                </span>
+                <span>
+                  {c.speed || 0} kbps · {c.queue || 0} queued
+                </span>
+              </div>
+              {c.source === "direct" && note}
+            </section>
+          )}
+          {(page === 4 || page === 5) && (
+            <Storage
+              key={page}
+              st={st}
+              go={go}
+              save={save}
+              cloud={page === 4}
+              edit={edit}
+            />
+          )}
+          {page === 6 && (
+            <section className="panel">
+              <Events st={st} />
+            </section>
+          )}
+          {page === 7 && <Host st={st} />}
+          {page === 8 && <Security api={api} save={save} lock={signOut} />}
+        </div>
+      </main>
+      {modal && (
+        <CameraForm camera={modal} close={() => edit(null)} save={save} />
+      )}
+      {clip && (
+        <Modal name="Playback" onClose={() => play(null)}>
+          <video controls autoPlay src={"/api/media/" + clip.id + "/video"} />
+          <a
+            href={"/api/media/" + clip.id + "/video?download=true"}
+            download={
+              clip.path
+                ?.split("/")
+                .pop()
+                .replace(/\.enc$/, "") || "recording.mp4"
+            }
+          >
+            <Download />
+            Save clip
+          </a>
+        </Modal>
+      )}
+      {request && (
+        <Confirm
+          request={request}
+          close={closeRequest}
+          api={api}
+          tell={tell}
+          lock={lock}
+        />
+      )}
+      {message}
+    </>
+  );
+}
+createRoot(document.getElementById("root")!).render(
+  <Gate Dashboard={App} api={api} />,
+);

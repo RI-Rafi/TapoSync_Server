@@ -1,0 +1,194 @@
+import os
+import time
+
+import pytest
+from cryptography.exceptions import InvalidTag
+from fastapi.testclient import TestClient
+
+from taposync.api import build
+from taposync.engine import Engine
+from taposync.media import ffmpeg
+from taposync.security import private
+from taposync.store import Store
+from tools.Recover import restore
+
+LOGIN = {"email": "owner@example.test", "password": "a testing passphrase only"}
+CONFIRM = {"confirmPassword": LOGIN["password"]}
+NEW = "a different testing passphrase"
+
+
+def client(app, ip="127.0.0.1"):
+    url = "http://127.0.0.1:8765" if ip == "127.0.0.1" else "https://192.168.0.12:8443"
+    return TestClient(app, base_url=url, client=(ip, 1111), headers={"x-taposync": "1"})
+
+
+def enroll(c):
+    result = c.post("/api/setup", json=dict(LOGIN, ticket=c.app.state.security.setup))
+    assert result.status_code == 200, result.text
+
+
+@pytest.fixture
+def host(tmp_path):
+    s = Store(tmp_path)
+    app = build(Engine(s), "192.168.0.12")
+    yield client(app), s
+    s.db.close()
+
+
+def test_setup_session_and_origin(host):
+    c, s = host
+    assert c.get("/api/access").json()["setup"]
+    assert c.post("/api/setup", json=LOGIN).status_code == 403
+    assert c.post("/api/login", json={"email": "a" * 32768}).status_code == 413
+    for url in ("state", "clips", "security", "media/1/thumb", "media/1/video"):
+        assert c.get("/api/" + url).status_code == 401
+    assert (
+        c.post(
+            "/api/setup", headers={"Origin": "https://outside.invalid"}, json=LOGIN
+        ).status_code
+        == 403
+    )
+    assert (
+        client(c.app, "192.168.0.4").post("/api/setup", json=LOGIN).status_code == 403
+    )
+    enroll(c)
+    assert c.post("/api/setup", json=LOGIN).status_code == 409
+    assert LOGIN["password"] not in s.get("owner")
+    assert "$argon2id$" in s.get("owner")
+    assert not s.get("setup_ticket")
+    assert c.get("/api/state").status_code == 200
+    assert c.post("/api/settings", json=s.settings.model_dump()).status_code == 401
+    assert c.post("/api/logout", json={}).is_success
+    assert c.get("/api/state").status_code == 401
+    assert c.post("/api/login", json={"password": LOGIN["password"]}).status_code == 401
+    assert c.post("/api/login", json=LOGIN).is_success
+    assert c.post(
+        "/api/security/password", json={**CONFIRM, "password": NEW}
+    ).is_success
+    assert c.get("/api/state").status_code == 401
+    assert c.post("/api/login", json=LOGIN).status_code == 401
+    assert c.post("/api/login", json={**LOGIN, "password": NEW}).is_success
+
+
+def test_timeout_no_refresh_from_polling(host):
+    c, _ = host
+    enroll(c)
+    assert c.post("/api/security/idle", json={**CONFIRM, "minutes": 1}).is_success
+    session = next(iter(c.app.state.security.sessions.values()))
+    session["last"] -= 58
+    before = session["last"]
+    assert c.get("/api/state").is_success
+    assert session["last"] == before
+    session["last"] -= 3
+    assert c.get("/api/security").status_code == 401
+    assert c.post("/api/activity", json={}).status_code == 401
+
+
+def test_lockout_survives_relaunch(host):
+    c, s = host
+    enroll(c)
+    for _ in range(5):
+        assert (
+            c.post("/api/login", json={**LOGIN, "password": "wrong"}).status_code == 401
+        )
+    other = client(build(Engine(s)))
+    assert other.post("/api/login", json=LOGIN).status_code == 429
+    assert len(s.rows("select * from audit where action='Failed authentication'")) == 5
+
+
+def test_selected_browser_and_ip(host):
+    c, s = host
+    enroll(c)
+    assert not any(
+        private(ip) for ip in ("0.0.0.0", "127.0.0.1", "169.254.1.1", "8.8.8.8")
+    )
+    assert client(c.app, "203.0.113.15").get("/api/access").status_code == 403
+    remote = client(c.app, "192.168.0.5")
+    assert remote.post("/api/login", json=LOGIN).json()["pending"]
+    assert remote.get("/api/state").status_code == 401
+    row = s.rows("select * from browsers where status='pending'")[0]
+    action = {**CONFIRM, "device": row["id"]}
+    assert c.post("/api/security/approve", json=action).is_success
+    assert remote.post("/api/login", json=LOGIN).json()["ok"]
+    assert c.post("/api/security/select", json=action).is_success
+    change = {**CONFIRM, "password": NEW}
+    assert c.post("/api/security/password", json=change).status_code == 403
+    wrong = client(c.app, "192.168.0.6")
+    wrong.cookies.update(remote.cookies)
+    assert wrong.post("/api/security/password", json=change).status_code == 401
+    assert remote.post("/api/security/password", json=change).is_success
+    assert c.get("/api/state").status_code == 401
+    for browser in [remote, c]:
+        assert browser.post("/api/login", json={**LOGIN, "password": NEW}).json()["ok"]
+    assert c.post(
+        "/api/security/revoke", json={**action, "confirmPassword": NEW}
+    ).is_success
+    assert remote.get("/api/state").status_code == 401
+    assert remote.post("/api/login", json={**LOGIN, "password": NEW}).json()["revoked"]
+    assert c.get("/api/security").json()["canChange"]
+
+
+def test_unattended_encrypted_capture(tmp_path):
+    home = tmp_path / "host"
+    folder = tmp_path / "camera"
+    folder.mkdir()
+    s = Store(home)
+    c = client(build(Engine(s)))
+    enroll(c)
+    cfg = s.cameras()["camera-2"]
+    cfg.source = "folder"
+    cfg.folder = str(folder)
+    cfg.enabled = True
+    cfg.schedule = [20000] * 24
+    s.save("camera-2", cfg)
+    assert c.post(
+        "/api/security/encryption", json={**CONFIRM, "enabled": True}
+    ).is_success
+    kit = c.post("/api/security/export", json=CONFIRM).json()["kit"]
+    s.db.close()
+
+    # Simulate a cold start with a newly arrived event and no browser.
+    t = time.time() - 50
+    clip = folder / time.strftime("%Y-%m-%d_%H-%M-%S.mp4", time.localtime(t))
+    ffmpeg(
+        "-f", "lavfi", "-i", "testsrc2=size=320x240", "-t", "2", "-c:v", "libx264", clip
+    )
+    os.utime(clip, (t, t))
+    s = Store(home)
+    e = Engine(s)
+    c = client(build(e))
+    e.start()
+    try:
+        until = time.monotonic() + 12
+        while time.monotonic() < until and not s.rows("select id from clips"):
+            time.sleep(0.15)
+        row = s.rows("select * from clips")[0]
+        assert c.get("/api/media/1/video").status_code == 401
+        assert not list(s.root().rglob("*.mp4")) and not list(s.root().rglob("*.jpg"))
+        assert row["path"].endswith(".mp4.enc")
+        encrypted = s.file(row["path"]).read_bytes()
+        assert c.post("/api/login", json=LOGIN).is_success
+        data = c.get("/api/media/1/video").content
+        assert data[4:8] == b"ftyp"
+        assert c.get("/api/media/1/thumb").content[:2] == b"\xff\xd8"
+        assert (
+            c.get("/api/media/1/video", headers={"Range": "bytes=7-25"}).content
+            == data[7:26]
+        )
+        assert c.get("/api/media/1/video?download=true").content == data
+        assert restore(kit, LOGIN["password"], encrypted) == data
+        with pytest.raises(InvalidTag):
+            restore(kit, NEW, encrypted)
+        assert {"Download", "Playback"} <= {
+            x["action"] for x in c.get("/api/security").json()["audit"]
+        }
+        assert c.post(
+            "/api/security/password", json={**CONFIRM, "password": NEW}
+        ).is_success
+        assert c.post("/api/login", json={**LOGIN, "password": NEW}).is_success
+        assert c.get("/api/media/1/video").content == data
+        s.file(row["path"]).write_bytes(encrypted[:-1])
+        assert c.get("/api/media/1/video").status_code == 409
+    finally:
+        e.stop()
+        s.db.close()

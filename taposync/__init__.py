@@ -1,0 +1,1 @@
+"""TapoSync Windows recorder."""

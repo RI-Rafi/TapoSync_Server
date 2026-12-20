@@ -1,0 +1,397 @@
+import datetime as dt
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+import av
+from PIL import ImageChops
+
+from .store import DAY, key_for
+from .vault import seal, thumbnail
+
+BASE = (
+    Path(sys.executable).parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parents[1]
+)
+FFMPEG = BASE / "bin" / "ffmpeg.exe"
+STAMP = "%Y-%m-%d_%H-%M-%S"
+av.logging.set_level(av.logging.PANIC)
+
+
+def ffmpeg(*args, timeout=120):
+    result = subprocess.run(
+        [
+            str(FFMPEG),
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            *map(str, args),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=timeout,
+    )
+    if result.returncode:
+        raise ValueError("FFmpeg could not process the video")
+    return result.stdout
+
+
+def analyse(path, thumb, sensitivity):
+    # Decode twice per second at most for the comparison. A global exposure
+    # transition is treated as motion, favouring evidence retention.
+    prev = None
+    motion = False
+    with av.open(
+        str(path),
+        options={
+            "protocol_whitelist": "file",
+            "format_whitelist": "nut,mov,matroska,webm,mpegts",
+        },
+    ) as media:
+        video = media.streams.video[0]
+        video.codec_context.thread_count = 2
+        length = (media.duration or 0) / av.time_base
+        next_frame = -1
+        saved = False
+        for frame in media.decode(video):
+            t = frame.time or 0
+            if t < next_frame:
+                continue
+            next_frame = t + 0.5
+            if not saved:
+                w = 480
+                frame.reformat(
+                    width=w,
+                    height=max(2, int(w * frame.height / frame.width)),
+                    format="rgb24",
+                ).to_image().save(thumb, "JPEG", quality=78)
+                saved = True
+            small = frame.reformat(width=96, height=54, format="gray").to_image()
+            if prev is not None:
+                diff = ImageChops.difference(prev, small).histogram()
+                if sum(diff[20:]) > 96 * 54 * (
+                    0.001 + 0.04 * (100 - sensitivity) / 100
+                ):
+                    motion = True
+                    break
+            prev = small
+        if not saved or length <= 0:
+            raise ValueError("No playable frames")
+    return length, motion
+
+
+def finish(store, cid, path, start, cfg, event=False):
+    encrypted = bool(store.get("encrypt"))
+    rel = key_for(cid, start) + (".mp4.enc" if encrypted else ".mp4")
+    out = store.file(rel)
+    thumb = thumbnail(out)
+    preview = thumb.with_suffix(".preview") if encrypted else thumb
+    tmp = out.with_suffix(".writing")
+    out.parent.mkdir(exist_ok=True, parents=True)
+    if encrypted or not out.exists():
+        with av.open(
+            str(path),
+            options={
+                "protocol_whitelist": "file",
+                "format_whitelist": "nut,mov,matroska,webm,mpegts",
+            },
+        ) as media:
+            if not media.streams.video:
+                raise ValueError("Missing video")
+            if cfg.audio and not media.streams.audio:
+                store.log("warning", "Source has no audio track.", cid)
+            aac = (
+                media.streams.audio
+                and media.streams.audio[0].codec_context.name == "aac"
+            )
+        audio = (
+            ["-map", "0:a:0?", "-c:a", "copy" if aac else "aac"]
+            if cfg.audio
+            else ["-an"]
+        )
+        ffmpeg(
+            "-fflags",
+            "+genpts+discardcorrupt",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            "nut,mov,matroska,webm,mpegts",
+            "-i",
+            path,
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            *audio,
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            tmp,
+            timeout=600,
+        )
+        with tmp.open("rb+") as fp:
+            os.fsync(fp.fileno())
+        if not encrypted:
+            tmp.replace(out)
+    try:
+        length, motion = analyse(tmp if encrypted else out, preview, cfg.sensitivity)
+        if encrypted:
+            seal(store, preview, thumb)
+            seal(store, tmp, out)
+    finally:
+        if encrypted:
+            tmp.unlink(missing_ok=True)
+            preview.unlink(missing_ok=True)
+    # Conservatively treat footage around a camera disconnect as an event.
+    if not event and store.rows(
+        "SELECT id FROM events WHERE kind IN ('warning','recovery') AND cam=? AND ts BETWEEN ? AND ? LIMIT 1",
+        (cid, start - 90, start + length + 90),
+    ):
+        event = True
+    with store.guard, store.mutex, store.db as db:
+        db.execute(
+            """INSERT OR IGNORE INTO clips(cam,start,seconds,path,size,motion)
+            VALUES(?,?,?,?,?,?)""",
+            (cid, start, length, rel, out.stat().st_size, int(motion or event)),
+        )
+        if motion or event:
+            # Keep both sides of the event, also when finalization is out of order.
+            db.execute(
+                """UPDATE clips SET motion=2 WHERE cam=? AND motion=0
+               AND start+seconds>=? AND start<=?""",
+                (cid, start - 2, start + length + 2),
+            )
+        elif store.rows(
+            """SELECT id FROM clips WHERE cam=? AND motion=1
+             AND start+seconds>=? AND start<=? LIMIT 1""",
+            (cid, start - 2, start + length + 2),
+        ):
+            db.execute(
+                "UPDATE clips SET motion=2 WHERE cam=? AND start=?", (cid, start)
+            )
+    path.unlink(missing_ok=True)
+
+
+def segment(store, cid, cfg, media, stop, report, clock=time.time):
+    video = media.streams.video[0]
+    tracks = [video] + (list(media.streams.audio[:1]) if cfg.audio else [])
+    output = None
+    current = None
+    stamps = {}
+    start = 0
+    first = None
+    lastbeat = 0
+    lastvideo = time.monotonic()
+
+    def close():
+        nonlocal output
+        if output is not None:
+            old, output = output, None
+            old.close()
+            if current.exists():
+                current.replace(current.with_suffix(".ready"))
+
+    try:
+        for p in media.demux(*tracks):
+            if stop.is_set():
+                break
+            if p.dts is None or p.pts is None or p.stream not in tracks:
+                continue
+            is_video = p.stream == video
+            pts = float(p.dts * p.time_base)
+            if is_video:
+                lastvideo = time.monotonic()
+            elif time.monotonic() - lastvideo > 15:
+                raise OSError("Video stalled")
+            if (
+                is_video
+                and p.is_keyframe
+                and (output is None or pts - first >= cfg.seconds - 0.05)
+            ):
+                close()
+                if not store.cleanup(incoming=16_000_000):
+                    raise OSError("Archive full")
+                now = int(clock())
+                start = (
+                    max(now, start + 1)
+                    if first is None
+                    else max(start + 1, round(start + pts - first))
+                )
+                if abs(start - now) > 4:
+                    start = now
+                current = store.file(key_for(cid, start) + ".nut")
+                while (
+                    current.exists()
+                    or current.with_suffix(".mp4").exists()
+                    or current.with_suffix(".mp4.enc").exists()
+                    or current.with_suffix(".ready").exists()
+                ):
+                    start += 1
+                    current = store.file(key_for(cid, start) + ".nut")
+                current.parent.mkdir(exist_ok=True, parents=True)
+                output = av.open(
+                    str(current), "w", format="nut", options={"flush_packets": "1"}
+                )
+                streams = {s.index: output.add_stream_from_template(s) for s in tracks}
+                first = pts
+                stamps = {}
+            if output is None or pts < first:
+                continue
+            if is_video and pts - first > cfg.seconds + 30:
+                raise ValueError("Keyframes missing")
+            idx = p.stream.index
+            offset = round(first / float(p.time_base))
+            p.dts -= offset
+            p.pts -= offset
+            if p.dts <= stamps.get(idx, -1):
+                continue
+            stamps[idx] = p.dts
+            p.stream = streams[idx]
+            output.mux(p)
+            if is_video and time.monotonic() - lastbeat > 3:
+                report("Recording", last=int(time.time()))
+                lastbeat = time.monotonic()
+    finally:
+        close()
+
+
+def live(store, cid, cfg, stop, report):
+    user, password = store.credentials(cid)
+    url = "rtsp://{}:{}@{}/{}".format(
+        quote(user, safe=""), quote(password, safe=""), cfg.host, cfg.stream
+    )
+    with av.open(url, options={"rtsp_transport": "tcp"}, timeout=(12, 12)) as media:
+        segment(store, cid, cfg, media, stop, report)
+
+
+def timestamp(src):
+    match = re.search(
+        r"(20\d\d)[_ -]?(\d\d)[_ -]?(\d\d)[_ T-]?(\d\d)[_.-]?(\d\d)[_.-]?(\d\d)",
+        src.stem,
+    )
+    if match:
+        return int(dt.datetime(*map(int, match.groups())).timestamp())
+    with av.open(
+        str(src),
+        options={
+            "protocol_whitelist": "file",
+            "format_whitelist": "mov,matroska,webm,mpegts",
+        },
+    ) as media:
+        created = media.metadata.get("creation_time")
+        if created:
+            return int(dt.datetime.fromisoformat(created).timestamp())
+    raise ValueError("Timestamp missing")
+
+
+def paced_copy(src, part, speed, stop, report):
+    # A shared folder may be on a network. Read in paced blocks and keep
+    # durable progress across restarts. Only this copy is rate limited.
+    size = src.stat().st_size
+    offset = part.stat().st_size if part.exists() else 0
+    if offset > size:
+        part.unlink()
+        offset = 0
+    with src.open("rb", buffering=0) as inp, part.open("ab", buffering=0) as dest:
+        inp.seek(offset)
+        while offset < size:
+            if stop.is_set():
+                return False
+            rate = speed()
+            if not rate:
+                report("Paused", speed=0, remaining=size - offset)
+                if stop.wait(1):
+                    return False
+                continue
+            tic = time.monotonic()
+            block = inp.read(max(1, min(131072, int(rate * 125 / 4))))
+            if not block:
+                raise OSError("Source changed")
+            dest.write(block)
+            offset += len(block)
+            stop.wait(max(0, len(block) / (rate * 125) - (time.monotonic() - tic)))
+            report(
+                "Importing",
+                speed=round(len(block) * 8 / 1000 / max(0.001, time.monotonic() - tic)),
+                remaining=size - offset,
+            )
+        os.fsync(dest.fileno())
+    return True
+
+
+def inbox(store, cid, cfg, stop, report):
+    folder = Path(cfg.folder)
+    if not folder.is_dir():
+        raise OSError("Export folder unavailable")
+    known = {
+        r["source"]
+        for r in store.rows("SELECT source FROM imported WHERE cam=?", (cid,))
+    }
+    files = []
+    for src in folder.iterdir():
+        if (
+            src.suffix.lower() not in (".mp4", ".mkv", ".ts", ".mov")
+            or not src.is_file()
+        ):
+            continue
+        stat = src.stat()
+        fid = hashlib.sha256(
+            f"{src.name}:{stat.st_size}:{stat.st_mtime_ns}".encode()
+        ).hexdigest()
+        if fid not in known and time.time() - stat.st_mtime > 15:
+            files.append((src, stat, fid))
+    report("Idle", queue=len(files), speed=0, last=int(time.time()))
+    for index, (src, stat, fid) in enumerate(sorted(files)):
+        if stop.is_set():
+            return
+        try:
+            start = timestamp(src)
+            if start > time.time() + 300 or start < time.time() - cfg.days * DAY:
+                raise ValueError("Outside retention")
+            if not store.cleanup(incoming=stat.st_size * 2):
+                raise OSError("Storage full")
+            report("Importing", queue=len(files) - index)
+            part = store.file(cid + "/inbox/" + fid + ".part")
+            part.parent.mkdir(exist_ok=True, parents=True)
+
+            def speed():
+                return store.cameras()[cid].speed(time.time())
+
+            if not paced_copy(src, part, speed, stop, report):
+                return
+            if src.stat().st_mtime_ns != stat.st_mtime_ns:
+                part.unlink(missing_ok=True)
+                continue
+            if not store.rows(
+                "SELECT id FROM clips WHERE cam=? AND start=?", (cid, start)
+            ):
+                finish(store, cid, part, start, cfg, event=True)
+            else:
+                part.unlink(missing_ok=True)
+            store.run("INSERT OR IGNORE INTO imported VALUES(?,?)", (cid, fid))
+            report(
+                "Idle",
+                queue=len(files) - index - 1,
+                speed=0,
+                remaining=0,
+                last=int(time.time()),
+            )
+        except (ValueError, av.FFmpegError):
+            store.run("INSERT OR IGNORE INTO imported VALUES(?,?)", (cid, fid))
+            report("Check exports", speed=0)
+            store.log(
+                "warning",
+                "Export skipped. Check start timestamp, format and retention window.",
+                cid,
+            )

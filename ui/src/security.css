@@ -1,0 +1,344 @@
+.authShell {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 30px;
+  background:
+    radial-gradient(ellipse at 28% 58%, #122322 0%, transparent 52%), #0b0e12;
+}
+.authBox {
+  width: min(936px, 100%);
+  display: grid;
+  grid-template-columns: 0.91fr 1.09fr;
+  overflow: hidden;
+  border: 1px solid #2b333b;
+  border-radius: 24px;
+  background: #15191f;
+  box-shadow: 0 20px 76px #0004;
+}
+.authArt {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  padding: 36px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: radial-gradient(
+    ellipse at 55% 44%,
+    #1c4943 0%,
+    #152a2d 44%,
+    #101b21 78%
+  );
+  border-right: 1px solid #2b373c;
+  min-height: 540px;
+}
+.authArt:before {
+  position: absolute;
+  inset: 0;
+  content: "";
+  background: radial-gradient(#a1c5db22 0.9px, transparent 1px);
+  background-size: 15px 15px;
+  z-index: -1;
+  mask-image: linear-gradient(transparent, black 24%, black 76%, transparent);
+}
+.authArt .brand {
+  padding: 0;
+}
+.scope {
+  position: absolute;
+  top: 46%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 76%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 1px solid #62bdac30;
+  box-shadow:
+    0 0 0 35px #62bdac07,
+    0 0 0 36px #62bdac16,
+    0 0 0 78px #62bdac05,
+    0 0 0 79px #62bdac12;
+  display: grid;
+  place-items: center;
+  z-index: -1;
+}
+.ticks {
+  position: absolute;
+  inset: 5%;
+  background: repeating-conic-gradient(
+    #96edd890 0 0.4deg,
+    transparent 0.4deg 3deg
+  );
+  mask-image: radial-gradient(
+    closest-side,
+    transparent 94%,
+    black 95%,
+    black 99%,
+    transparent 100%
+  );
+}
+.scope i,
+.scope b {
+  position: absolute;
+  inset: 1%;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  border-top-color: #69dfb5;
+  transform: rotate(18deg);
+}
+.scope b {
+  transform: rotate(198deg);
+  opacity: 0.52;
+}
+.focal {
+  width: 75%;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: repeating-radial-gradient(#2c4849 1px, #0d191d 3px, #1e3035 4px);
+  box-shadow:
+    inset 0 0 14px 6px #000a,
+    0 0 0 1px #559889,
+    0 10px 40px #070f15;
+}
+.optic {
+  width: 79%;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  border: 4px solid #081016;
+  border-radius: 50%;
+  box-shadow:
+    inset 0 0 15px #000c,
+    0 0 0 1px #3a6762,
+    0 0 0 4px #111d21;
+  background:
+    radial-gradient(circle at 32% 16%, #82dfd037, transparent 28%),
+    radial-gradient(circle, #101e26 35%, #0e1e26 51%, #1e5351 69%, #070f12 75%);
+}
+.optic svg {
+  color: #83f2cb;
+  width: 38%;
+  height: 38%;
+  stroke-width: 1.3;
+  filter: drop-shadow(0 0 10px #57e4b57a);
+}
+.authFoot span,
+.authTag,
+.authNote,
+.security h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.authFoot span {
+  color: #b5f5e1;
+  font-weight: 570;
+}
+.authFoot p {
+  max-width: 305px;
+  color: #a1b5b9;
+  font-size: 13px;
+  margin-top: 9px;
+}
+.authForm {
+  padding: 44px 54px;
+  align-self: center;
+}
+.authForm h1 {
+  font-size: 29px;
+}
+.authTag {
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 560;
+  margin-bottom: 18px;
+}
+.authTag svg {
+  width: 16px;
+}
+.authForm p {
+  margin-top: 9px;
+}
+.authForm form {
+  margin-top: 24px;
+  gap: 17px;
+}
+.secretInput {
+  position: relative;
+  margin-top: 7px;
+}
+.secretInput input {
+  margin: 0;
+  padding: 13px 40px;
+}
+.secretInput > svg {
+  position: absolute;
+  top: 13px;
+  left: 13px;
+  color: var(--dim);
+  width: 16px;
+}
+.secretInput .icon {
+  position: absolute;
+  right: 7px;
+  top: 7px;
+}
+.authForm .primary {
+  margin-top: 4px;
+  padding: 13px;
+  font-size: 14px;
+}
+.authNote {
+  margin-top: 21px;
+  font-size: 11px;
+  color: #96a1af;
+  gap: 6px;
+}
+.authNote svg {
+  width: 13px;
+}
+.authForm > .hint {
+  margin-top: 25px;
+}
+.security {
+  display: grid;
+  gap: 19px;
+  min-width: 0;
+}
+.security h2 svg {
+  width: 19px;
+  color: var(--green);
+}
+.statusStrip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 15px;
+  background: linear-gradient(105deg, #162c29, #161d22 72%);
+  border-color: #2a413c;
+}
+.shieldSeal {
+  display: grid;
+  place-items: center;
+  background: #20453b;
+  border-radius: 14px;
+  width: 48px;
+  height: 48px;
+  flex: none;
+  margin-right: 5px;
+  color: var(--green);
+}
+.shieldSeal svg {
+  width: 27px;
+  height: 27px;
+}
+.security .row {
+  font-size: 13px;
+}
+.security select {
+  width: auto;
+}
+.securityLine {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: #acb7c4;
+}
+.securityLine b,
+.security b {
+  font-weight: 550;
+  color: var(--text);
+}
+.securityLine .failed {
+  color: #f1af75;
+}
+.securityLine .inline,
+.securityLine {
+  flex-wrap: wrap;
+}
+.security .pill {
+  white-space: nowrap;
+}
+.security div {
+  overflow-wrap: anywhere;
+}
+.security .two button {
+  margin-top: auto;
+}
+.confirm {
+  z-index: 80;
+}
+.confirm .dialog {
+  max-width: 440px;
+}
+.confirm p {
+  margin: 0;
+}
+@media (max-width: 880px) {
+  .authForm {
+    padding: 35px;
+  }
+  .authArt {
+    padding: 28px;
+  }
+  .authBox {
+    grid-template-columns: 0.8fr 1.2fr;
+  }
+}
+@media (max-width: 700px) {
+  .authShell {
+    padding: 16px;
+  }
+  .authBox {
+    display: block;
+    max-width: 465px;
+  }
+  .authArt {
+    min-height: 94px;
+    padding: 26px 24px;
+  }
+  .authFoot {
+    display: none;
+  }
+  .scope {
+    top: 53%;
+    left: 85%;
+    width: 115px;
+  }
+  .authForm {
+    padding: 26px 24px;
+  }
+  .authForm h1 {
+    font-size: 25px;
+  }
+  .security,
+  .statusStrip {
+    gap: 14px;
+  }
+  .statusStrip {
+    flex-wrap: wrap;
+  }
+  .authForm input {
+    font-size: 16px;
+  }
+  .lockNow {
+    font-size: 0;
+    gap: 0;
+  }
+  .statusStrip .inline > div {
+    min-width: 0;
+  }
+  .securityLine .inline {
+    gap: 6px;
+  }
+  .securityLine button {
+    padding: 8px 10px;
+  }
+}

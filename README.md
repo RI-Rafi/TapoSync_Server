@@ -1,0 +1,122 @@
+# TapoSync for Windows
+
+TapoSync records compatible RTSP cameras, imports exported video, and can back up selected clips to Google Drive or MEGA. This Windows x64 pilot runs locally. Both example camera profiles start disabled.
+
+## Clone and install on a Windows server
+
+Use the Windows account that will run the recorder. Install Git for Windows, 64-bit Python 3.12 with its Windows launcher, and Node.js 22 with npm. Open a new, regular PowerShell window. Copy the HTTPS clone URL from the repository’s **Code** menu. If the repository is private, use an account with access and complete the GitHub sign-in prompt. Keep tokens out of URLs.
+
+```powershell
+Set-Location $HOME
+$repo = Read-Host 'Paste the HTTPS clone URL'
+git clone $repo TapoSync_Server
+Set-Location .\TapoSync_Server
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tools\package.ps1 -Install
+```
+
+The build needs internet access. It creates a virtual environment, installs the locked dependencies, checks the rclone download, builds the dashboard, runs tests and packages the Windows app. On success it installs the unsigned application in `%LOCALAPPDATA%\Programs\TapoSync` and creates the **TapoSync** desktop shortcut. Open that shortcut. No camera, cloud account, firewall change or scheduled task is configured by the build.
+
+To build a portable ZIP instead, omit `-Install`. Extract the entire **TapoSync-Windows-x64.zip** and keep the app folder intact. The portable app uses the same per-user data folder on this computer.
+
+## First launch
+
+1. Start **TapoSync.exe** from the desktop shortcut or the extracted folder. The tray app opens the dashboard in your browser.
+2. In the window opened by the app, choose **Create your login**. Enter an email and a unique master password of 15–256 characters. Confirm the password. This signs you in on the recorder. Save your credentials in a password manager. The email is a local username. There is no email verification or reset service. If you refreshed the setup page, choose **Open dashboard** from the tray to get a new setup link. Use the same login every time you return after a lock or restart.
+3. In **Storage**, select an empty folder on the recording volume, for example D:\Recordings. Do this before capturing. Adjust the storage budget and free-space reserve for this volume. This app does not repartition disks. It checks the .taposync marker when a disk returns. Keep that file with the archive.
+4. In the Tapo mobile app create a dedicated camera account under the camera’s Advanced Settings. Find the camera’s local IPv4 address. Use **Camera 1 → Set up**, enter this address and the separate camera username and password, enable recording, and save. Use the main stream and audio. The recorder expects a private IPv4 address on RTSP port 554. If the stream fails check privacy mode, network isolation and simultaneous stream limits. [TP-Link RTSP help](https://www.tp-link.com/us/support/faq/2680/)
+5. Allow about one segment plus processing time. Under **Recordings**, play two clips and check audio, timestamps and continuity. The camera card shows a thumbnail of the last completed clip. Pin important evidence before rotation. The official camera app remains independent.
+6. In **Cloud backup**, choose one provider, connect on the recording computer, then save settings. For Google authorize in the Windows browser while signed in interactively. For MEGA use a compatible account with email and password. This build has no MEGA two-factor challenge flow. Do not disable account protections. Confirm a new clip is in the TapoSync folder and test restoring a copy from another device. Encrypted copies need your recovery kit. Then decide whether to enable **Automatic cloud cleanup**. It permanently deletes eligible cloud objects, including copies still on the recorder. Unlinking forgets credentials and tracking, leaving previous remote objects in place.
+7. Stop the tray app, reopen the same shortcut, and sign in again. Your saved email, password hash, camera settings and storage configuration should persist. Use this verification before enabling startup.
+
+### Login and configuration after a restart
+
+A restart signs out all browsers. If **Create your login** reappears, stop before enrolling again. Check the Windows account and use the tray menu **Open data folder**. The expected database is `%LOCALAPPDATA%\TapoSync\catalog.sqlite`. A different Windows account, a different machine or a custom `--home` folder selects a separate profile. Keep the same Windows user and data folder for all launches and for Task Scheduler.
+
+Source control contains no runtime profile. Set up the server separately and reconnect the cameras and cloud provider there. Back up the data folder privately with TapoSync stopped. Store the recovery kit separately. Avoid running two recorders against the same cameras during migration.
+
+## Import exported recordings
+
+**Camera 2** starts in app-only mode. The program cannot directly download remote SD recordings through the Tapo relay. Use one of the following workflows.
+
+* **Import one event**. Save an event from Tapo to your phone or computer. Use **Recordings → Import event**, choose the H.264 MP4 (up to 512 MB) and confirm its start time. TapoSync will copy it immediately. The server checks the configured retention period.
+* **Import a batch**. Place fully downloaded files into a dedicated folder the server can read. Change the camera source to **Export folder**, select the folder, enable watching, and save. MP4, MOV, MKV and TS inputs should include YYYY-MM-DD_HH-MM-SS in the filename. An embedded creation timestamp is the fallback and may be the time of export. Use original start times. Write to a temporary extension and rename after completion. Only the selected folder is watched, without recursion. A rejected file can be retried by correcting its name or modification time.
+* The bandwidth screen controls the rate of reads from that folder, including a reachable share. An hourly cap of zero pauses reads. Rates use decimal kbps. The server polls about every 15 seconds while idle. File transfer throttling does not affect the phone’s original Tapo download or guarantee packet-level WAN limits. Live RTSP sources do not use this cap.
+* **App access only** cannot detect a power loss at the remote site or automatically retrieve events after it. Check the camera in Tapo after an outage. Import available events before they are overwritten. A watched folder's status describes the folder connection only.
+
+## Storage and backup
+
+The local recorder preserves the H.264 bitstream. AAC audio is copied when present and other audio is converted to AAC for playback. Segments begin at keyframes, so nominal 10, 30 or 60 second cuts vary. Start times use the Windows host clock. Each camera has its own year/month/day folders and timestamp-only MP4 and JPEG names. The three-day setting is a maximum age. Local and cloud storage rotate independently. Available recording time depends on the combined bitrate and usable space.
+
+| Camera cloud mode | Upload policy |
+| --- | --- |
+| Hybrid Continuous (default) | Keep recent footage for 12 hours by default, then prioritize motion and adjacent segments until the age limit |
+| Full backup | All segments until the age limit |
+| Motion only | Detected events and adjacent clips |
+| Local only | Disable cloud management for this camera, leaving existing remote files untouched |
+
+Hybrid and Motion use changes in sampled frames. Shadows, lighting and camera movement can generate false positives. Brief or distant movements may be missed. Exported events count as motion. Use Full backup when every segment matters. Pins protect existing copies from automatic rotation and can fill the disk. Pinning cannot recover a deleted file. The app verifies upload size and tracks the provider object ID for cleanup. Download cloud-only footage from the provider. For encrypted copies use the recovery instructions below. The app does not empty Trash or delete originals from the camera or watched export folder.
+
+For Google the suggested limit is 15 GB and for MEGA it is 20 GB. Both default to a 2 GB reserve. Other account usage can shorten coverage. The app queries free space. With cloud cleanup disabled, new uploads pause at the reserve. The queue prioritizes recent clips after an outage. On extreme disk pressure the server can evict unprotected, unuploaded clips after exhausting other options. The activity log records this. Thumbnails, incomplete files and database space are additional overhead.
+
+## Security
+
+The dashboard, API, playback, downloads and thumbnails require a signed-in session. Setup is restricted to a launch from the recorder. Sign in and open **Security** to manage access.
+
+* **Sign-in & lock** defaults to 15 minutes of inactivity. Choose 1, 5, 10, 15, 30 or 60 minutes. A session lasts up to 12 hours. Use **Lock dashboard** when you leave. Background dashboard refreshes do not extend access. Five failed checks from one IP within five minutes trigger a cooldown. Login and confirmation failures share a counter that survives app restarts.
+* **Password changes** default to the recorder laptop at `127.0.0.1`. To choose another laptop, first approve its browser over the optional private LAN below. Choose **Select laptop** next to its IP in **Authorized browsers**. That browser must keep its cookie and use that same IP. Reserve its IP in your router. Only the currently selected laptop can change the password. Changing it requires the old password and signs out every browser. The recorder owner can reassign the laptop with the current password. Revoking the selected browser returns password changes to the recorder.
+* **Security activity** lists recent successes, failures, playback, downloads and changes. The recorder displays the last 120 events. At startup it removes entries older than 90 days. The local database is not tamper-proof. **Network exposure** shows active TCP listeners owned by the app and its helpers. The default dashboard uses only `127.0.0.1:8765`. Cloud helpers can temporarily listen on other loopback ports. This is not an inventory of other Windows services.
+* The recorder requires password confirmation for sensitive actions including camera configuration, storage changes, cloud linking, pin changes, encryption and browser management. Master passwords are hashed with Argon2id. Windows protects saved camera credentials, cloud credentials and the separate archive key using [DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata). Keep the recorder account and recording drive private. Anyone with control of that account or Windows administrator access can potentially read files or modify the app. Use Windows disk encryption where available.
+
+### Optional recording encryption and recovery
+
+Before recording, open **Security → Recording encryption → Enable encryption**. This setting starts off. It protects newly finalized videos and local thumbnails with AES-256-GCM and uploads the encrypted video bytes. The dashboard decrypts authorized playback, and **Save clip** exports a normal video. Earlier files, temporary or damaged capture files, original imports, downloaded plaintext exports and catalog metadata are outside this protection. Disabling it leaves previously encrypted files encrypted.
+
+Immediately choose **Back up recovery key**. Keep the downloaded `TapoSync-recovery.key` in a separate, secure place away from the recorder and cloud recordings. The kit only recovers footage. Store the password used at export separately. After a password change, export a fresh kit. Older kits still work with their original password. Loss of both the Windows profile and the kit can make encrypted recordings unrecoverable.
+
+Test recovery on a trusted computer using a downloaded `.mp4.enc` file and the supplied **Recover.py**. With Python 3.12 installed, run the following from the folder containing the utility and copies of the two files. Substitute the actual filenames. Enter the export-time master password when prompted. The output must be a new file.
+
+```powershell
+python -m pip install "cryptography>=44"
+python Recover.py TapoSync-recovery.key clip.mp4.enc restored.mp4
+```
+
+## Load shedding and restart
+
+* Camera or router offline — RTSP retries after 2, 4, 8 seconds and so on up to 60 seconds. Recent segments around an interruption are treated as events. A partial segment is closed when possible. No system can recover images that an unpowered camera never captured.
+* Internet offline — local recording continues while the LAN is available. Eligible pending uploads are derived from the persistent SQLite catalog, and failures retry. A partial watched-folder import resumes from its saved byte count if its source has not changed.
+* Server shutdown — on startup the recorder checks its heartbeat and attempts to finalize interrupted NUT segments. It keeps failed fragments with a .damaged extension for review. A recording gap during server downtime requires independent camera SD footage and manual import. Recovery cannot guarantee the last frames.
+* Keep the Wi-Fi access point, router and camera on backup power if continuous operation is important. The server must remain awake. Its battery cannot power the cameras or router. Validate battery life and behavior on return of AC power. Never rely on a recording status alone. Test playback and cloud retrieval.
+
+### Start after reboot
+
+The recorder and backup queue start independently of dashboard sign-in. Closing or locking the dashboard leaves recording active while the tray app runs. To start recording before Windows sign-in, finish initial setup, verify the saved configuration after restarting, and stop TapoSync from its tray menu.
+
+For an installed copy, open **PowerShell as Administrator** under the same Windows user that configured TapoSync and run the following. For a portable copy, run the script from the extracted application folder.
+
+```powershell
+Set-Location "$env:LOCALAPPDATA\Programs\TapoSync"
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\StartOnBoot.ps1
+```
+
+Use your Windows account password at the local Task Scheduler prompt. The task runs before interactive sign-in and permits battery operation. The dashboard password is separate. Leave the LAN argument blank for recorder-only access. If the laptop loses all power, it must power back on and boot Windows for the task to run.
+
+Start that task in Task Scheduler, or reboot to test. Open http://127.0.0.1:8765 from the server. This unattended mode does not show a tray icon. Stop the task before changing between unattended and tray use, authorizing Google, updating the installation or moving files. Disable or remove the task through Task Scheduler to revert. Keep the selected recording path and PC clock stable.
+
+### Optional phone and laptop access
+
+LAN is off by default. No firewall, router or startup changes are made when you open TapoSync. Use only a trusted private network. Never port-forward this dashboard or RTSP. Keep Windows Firewall enabled.
+
+1. Complete first-time login on the recorder. Only if LAN access is required, stop the tray app and launch `.\TapoSync.exe --lan 192.168.1.20`, substituting the recorder's reserved private IPv4 address. For the boot task use `-LanAddress 192.168.1.20` when registering it. Only explicit private IPv4 addresses are accepted. Restart without that option to disable LAN. Update the boot task too if applicable.
+2. The optional listener uses HTTPS port 8443 on that address. Verify and trust the public certificate from `%LOCALAPPDATA%\TapoSync\lan.pem` on your client before entering credentials. Keep `lan-key.pem` private. The generated certificate is self-signed. If Windows Firewall requires a rule, restrict it to the private profile and the intended client addresses.
+3. From the client open `https://192.168.1.20:8443` with your recorder’s IP. Enter the same login and a recognizable browser name. On the recorder, open **Security → Authorized browsers**. Match the displayed request code and IP, then approve with your master password. Sign in again on the client. After a client IP change or clearing cookies, approval is required again. Revocation invalidates that browser’s sessions.
+4. LAN clients can view, download, import and pin footage. Camera, storage, cloud and access administration remain on the recorder. The old pairing key no longer grants access.
+
+### Updating the server
+
+Stop the tray app or scheduled task and make a private backup of the data folder first. In PowerShell under the same Windows account, return to the clone and run `git pull --ff-only`. After a successful pull, rerun the installation command and reopen the shortcut or restart the task. Keep the recording directory and data folder outside the checkout.
+
+## Developer checks
+
+Run the packaging script from the repository root. Its generated files under dist are replaced on a rebuild. After building, run `.\.venv\Scripts\python.exe run.py` for a source launch. Stop all recorder instances before running `.\.venv\Scripts\python.exe -m tools.smoke` for a packaged restart test using a disposable profile. The optional `tools.rtsp_test` requires a verified MediaMTX executable in `bin\localtest` for a loopback-only outage simulation. Test media uses generated patterns and tones.
+
+The bundle includes [FFmpeg via imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg), [PyAV](https://github.com/PyAV-Org/PyAV), [rclone](https://rclone.org/), React, Lucide, Inter and Manrope. FFmpeg is distributed under its applicable GPL terms. See [FFmpeg source](https://ffmpeg.org/download.html), [Gyan builds](https://www.gyan.dev/ffmpeg/builds/) and [rclone source and license](https://github.com/rclone/rclone/tree/v1.76.1). Review third-party licenses before redistribution.
