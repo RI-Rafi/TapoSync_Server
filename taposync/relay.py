@@ -262,12 +262,12 @@ class Trial:
             d for d in self.transport.list_cameras(self.base) if d.get("deviceId")
         ]
 
-    def calendar(self, index):
+    def calendar(self, index, days=7):
         self.stage = "dates"
         self.selected = self.devices[index]
         self.clips = []
         self.dates = []
-        data = self.transport.recording_dates(self.base, self.selected, days=7)
+        data = self.transport.recording_dates(self.base, self.selected, days=days)
         self.dates = sorted(
             {d for d in data.get("dates", []) if re.fullmatch(r"\d{8}", d)},
             reverse=True,

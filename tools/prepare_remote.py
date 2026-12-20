@@ -79,6 +79,19 @@ code = code.replace(
     "from urllib.request import Request, urlopen",
     "from urllib.request import Request, HTTPRedirectHandler, HTTPSHandler, build_opener",
 )
+# Allow the unattended worker to pace actual relay reads before buffering.
+wrap = "with self.verify_context.wrap_socket(plain, server_hostname=host) as sock:"
+assert code.count(wrap) == 1
+code = code.replace(
+    wrap,
+    wrap
+    + "\n                if getattr(self, 'pace', None):\n                    sock = self.pace(sock)",
+)
+code = code.replace(
+    "while time.monotonic() < deadline:",
+    "while time.monotonic() < deadline + getattr(sock, 'paced_seconds', 0):",
+)
+code = code.replace("sock.settimeout(3)", "sock.settimeout(20)")
 regional = "regional_url = str(result['appServerUrl'])"
 assert code.count(regional) == 1
 code = code.replace(

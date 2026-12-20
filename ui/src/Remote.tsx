@@ -98,6 +98,18 @@ export default function Remote({ api, save, st, play, go, refresh }) {
   const destination =
     options.find((c) => c.id === dest) ||
     (options.length === 1 ? options[0] : null);
+  const route = destination
+    ? (st.settings.routes[destination.id] ?? st.settings.provider)
+    : "none";
+  const automatic = (cam, on) =>
+    save(
+      "remote/automatic/" + cam.id,
+      { enabled: on, selection: v?.selection, camera: v?.camera },
+      refresh,
+      on
+        ? "Allow this recorder to save the authorized Tapo session with Windows encryption and download clips automatically after restarts?"
+        : "Stop automatic downloads and remove this camera’s saved Tapo session?",
+    );
   const clip = v?.clips?.[index];
   const reason = (c) =>
     c.start + c.duration > st.now
@@ -110,6 +122,32 @@ export default function Remote({ api, save, st, play, go, refresh }) {
   const transfer = progress || v?.progress;
   return (
     <div className="remote">
+      {st.cameras
+        .filter((c) => c.automatic)
+        .map((c) => (
+          <section className="panel" key={c.id}>
+            <div className="row">
+              <h2>{c.name} · Automatic SD downloads</h2>
+              <button onClick={() => automatic(c, false)}>
+                Stop and forget
+              </button>
+            </div>
+            <div className="row">
+              <span>
+                {c.status}
+                {c.percent ? " · " + c.percent + "%" : ""} · {c.queue || 0}{" "}
+                queued
+              </span>
+              <button onClick={() => go(3)}>
+                {c.speed || 0} / {c.limit} kbps · Bandwidth
+              </button>
+            </div>
+            <small>
+              Continues after dashboard sign-out. To renew access, connect below
+              and select this camera again.
+            </small>
+          </section>
+        ))}
       {error && (
         <div role="alert" className="hint amber">
           <AlertTriangle />
@@ -138,7 +176,7 @@ export default function Remote({ api, save, st, play, go, refresh }) {
             ) : (
               <button disabled={locked} onClick={() => run("disconnect")}>
                 <LogOut />
-                Disconnect
+                Disconnect browser
               </button>
             )}
           </div>
@@ -151,9 +189,9 @@ export default function Remote({ api, save, st, play, go, refresh }) {
               </p>
               <div className="hint">
                 <ShieldCheck />
-                Only this local dashboard session can access the connection.
-                Signing out or restarting clears it. TapoSync does not save your
-                TP-Link password.
+                Manual access ends at dashboard sign-out. Automatic downloads
+                use a separate Windows-protected session. TapoSync does not save
+                your TP-Link password.
               </div>
               <button
                 className="primary"
@@ -268,6 +306,23 @@ export default function Remote({ api, save, st, play, go, refresh }) {
       {selected && (
         <section className="panel">
           <h2>SD card · {selected.model}</h2>
+          {destination && (
+            <div className="hint">
+              <ShieldCheck />
+              <span>
+                {destination.name} · Fetch completed clips using the hourly
+                schedule, including after an outage. Zero kbps pauses transfers.
+              </span>
+              <button
+                disabled={locked}
+                onClick={() => automatic(destination, true)}
+              >
+                {destination.automatic
+                  ? "Renew access"
+                  : "Enable automatic downloads"}
+              </button>
+            </div>
+          )}
           {v.dates.length === 0 ? (
             <p>
               No recent dates returned. Check the camera’s power, SD card and
@@ -323,13 +378,10 @@ export default function Remote({ api, save, st, play, go, refresh }) {
                   <small>
                     {destination.days} day retention · Audio{" "}
                     {destination.audio ? "on" : "off"} ·{" "}
-                    {destination.mode === "off" ||
-                    st.settings.provider === "none"
+                    {destination.mode === "off" || route === "none"
                       ? "Local only"
                       : "Eligible for " +
-                        (st.settings.provider === "drive"
-                          ? "Google Drive"
-                          : "MEGA") +
+                        (route === "drive" ? "Google Drive" : "MEGA") +
                         " backup"}
                   </small>
                 )

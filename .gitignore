@@ -43,6 +43,8 @@
 # Generated Topo sources and binaries stay excluded.
 !/tools/prepare_remote.py
 !/taposync/relay.py
+!/taposync/autosync.py
+!/tests/test_automatic.py
 !/taposync/remote.py
 !/tests/test_remote.py
 !/ui/src/Remote.tsx

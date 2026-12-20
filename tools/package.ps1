@@ -5,9 +5,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
-    if ($Install -and (Get-Process -Name TapoSync -ErrorAction SilentlyContinue)) {
-        throw 'Stop the running tray app or recorder task before updating.'
-    }
+    # Build and test while the installed recorder continues to capture.
+    # Install.ps1 handles the short stop, replacement and automatic restart.
     if (!(Get-Command npm.cmd -ErrorAction SilentlyContinue)) { throw 'Install Node.js 22 with npm and reopen PowerShell.' }
     $python = Join-Path $PWD '.venv\Scripts\python.exe'
     if (!(Test-Path -LiteralPath $python)) {

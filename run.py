@@ -142,6 +142,20 @@ def main():
         )
 
     srv = server("127.0.0.1", 8765)
+    # Only the local installer uses this Windows event. No HTTP shutdown endpoint.
+    update_event = win32event.CreateEvent(
+        None, True, False, rf"Global\TapoSyncUpdate-{os.getpid()}"
+    )
+
+    def wait_for_update(icon=None):
+        win32event.WaitForSingleObject(update_event, win32event.INFINITE)
+        engine.shutdown.set()
+        for stop, _, _ in list(engine.workers.values()):
+            stop.set()
+        srv.should_exit = True
+        if icon is not None:
+            icon.stop()
+
     engine.start()
     lan = None
     if args.lan:
@@ -161,6 +175,7 @@ def main():
         spawn(serve_lan)
     try:
         if args.headless:
+            spawn(wait_for_update)
             try:
                 srv.run()
             except KeyboardInterrupt:
@@ -192,7 +207,12 @@ def main():
                     pystray.MenuItem("Stop TapoSync", quit_ui),
                 ),
             )
-            icon.run()
+
+            def setup(icon):
+                icon.visible = True
+                spawn(wait_for_update, icon)
+
+            icon.run(setup=setup)
             srv.should_exit = True
             worker.join(timeout=5)
     finally:

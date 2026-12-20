@@ -15,14 +15,14 @@ from typing import Literal
 import av
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import vault
 from .engine import Engine
-from .media import BASE, finish
+from .media import BASE, FFMPEG, finish
 from .security import Access, local, machine_only
 from .store import Camera, Settings, protect
 
@@ -139,6 +139,7 @@ def build(engine: Engine, lan_host=""):
                     **cam.model_dump(),
                     "id": cid,
                     "auth": auth,
+                    "automatic": bool(cam.source == "direct" and s.get("auto:" + cid)),
                     **rec,
                     **live,
                     "limit": cam.speed(now),
@@ -152,7 +153,10 @@ def build(engine: Engine, lan_host=""):
             "free": free,
             "local": local(request),
             "idle": security.idle(),
-            "cloud": engine.cloud.state,
+            "cloud": engine.clouds[cfg.provider].state
+            if cfg.provider != "none"
+            else {"status": "Disconnected"},
+            "clouds": {p: c.state for p, c in engine.clouds.items()},
             "cameras": cameras,
             "linked": [p for p in ("drive", "mega") if s.get("cloud:" + p)],
             "events": s.rows("SELECT * FROM events ORDER BY id DESC LIMIT 80"),
@@ -203,7 +207,7 @@ def build(engine: Engine, lan_host=""):
         if data.source == "direct" and data.enabled:
             raise HTTPException(
                 409,
-                "Use Remote Tapo to download manually. Scheduled downloads require an export folder.",
+                "Enable automatic downloads on the Remote Tapo page.",
             )
         if (
             cid in cameras
@@ -214,7 +218,12 @@ def build(engine: Engine, lan_host=""):
             raise HTTPException(
                 400, "Re-enter camera credentials for a changed address."
             )
-        s.save(cid, Camera.model_validate(data.model_dump()), auth)
+        with s.cloud_guard:
+            s.save(cid, Camera.model_validate(data.model_dump()), auth)
+            if data.source != "direct" or (
+                cid in cameras and cameras[cid].model != data.model
+            ):
+                s.run("DELETE FROM config WHERE k=?", ("auto:" + cid,))
         if auth and cid in engine.workers:
             engine.workers[cid][0].set()
         s.log("settings", "Camera settings saved.", cid)
@@ -223,7 +232,13 @@ def build(engine: Engine, lan_host=""):
     @app.post("/api/settings")
     def settings(request: Request, data: Settings):
         machine_only(request)
-        if data.reserve >= data.local_gb or data.cloud_reserve >= data.cloud_gb:
+        if any(cid not in s.cameras() for cid in data.routes):
+            raise HTTPException(400, "Unknown camera in cloud assignments.")
+        if (
+            data.reserve >= data.local_gb
+            or data.cloud_reserve >= data.cloud_gb
+            or any(a.cloud_reserve >= a.cloud_gb for a in data.accounts.values())
+        ):
             raise HTTPException(
                 400, "Each reserve must be smaller than its storage limit."
             )
@@ -281,21 +296,20 @@ def build(engine: Engine, lan_host=""):
     @app.post("/api/unlink/{provider}")
     def unlink(request: Request, provider: Literal["mega", "drive"]):
         machine_only(request)
-        if s.settings.provider == provider or (
-            engine.cloud.backend and engine.cloud.backend.provider == provider
-        ):
+        if s.settings.active(provider, s.cameras()) or engine.clouds[provider].backend:
             raise HTTPException(
-                409, "Select No cloud, save and wait for disconnection first."
+                409,
+                "Unassign all cameras from this account, save and wait for disconnection first.",
             )
         s.run("DELETE FROM config WHERE k=?", ("cloud:" + provider,))
         s.run("DELETE FROM copies WHERE provider=?", (provider,))
         s.log("settings", "Cloud disconnected. Remote recordings left intact.")
         return {"ok": True}
 
-    transfer = threading.Lock()
+    transfer = engine.transfer
     from .remote import install_remote
 
-    install_remote(app, security, s, transfer)
+    install_remote(app, security, s, transfer, engine)
 
     @app.post("/api/import/{cid}")
     async def import_event(request: Request, cid: str, start: int):
@@ -359,8 +373,11 @@ def build(engine: Engine, lan_host=""):
     def clips(
         cam: str = "", day: str = "", kind: str = "", before: int = 0, tie: int = 0
     ):
-        cond = ["(local=1 OR p.state='ok')"]
-        args = [s.settings.provider]
+        cond = [
+            "(local=1 OR p.state='ok' OR EXISTS(SELECT 1 FROM copies x WHERE x.clip=c.id AND x.state='ok'))"
+        ]
+        route, params = s.settings.route_sql()
+        args = list(params)
         if cam:
             cond.append("cam=?")
             args.append(cam)
@@ -386,8 +403,8 @@ def build(engine: Engine, lan_host=""):
             cond.append("(start<? OR (start=? AND c.id<?))")
             args.extend([before, before, tie])
         return s.rows(
-            """SELECT c.*,p.state as backup FROM clips c LEFT JOIN copies p
-            ON p.clip=c.id AND p.provider=? WHERE """
+            f"""SELECT c.*,p.state as backup,p.provider as backup_provider FROM clips c LEFT JOIN copies p
+            ON p.clip=c.id AND {route} WHERE """
             + " AND ".join(cond)
             + " ORDER BY start DESC,c.id DESC LIMIT 96",
             args,
@@ -399,12 +416,93 @@ def build(engine: Engine, lan_host=""):
             s.run("UPDATE clips SET pin=1-pin WHERE id=?", (clip,))
         return {"ok": True}
 
+    conversion = threading.Lock()
+
+    def compatibility(file):
+        if file.stat().st_size > 128 * 1024 * 1024:
+            raise HTTPException(413, "Use Save clip for larger recordings.")
+        if not conversion.acquire(False):
+            raise HTTPException(409, "A recording is already being converted.")
+        try:
+            with vault.budget:
+                raw = (
+                    vault.open_media(s, file)
+                    if file.suffix == ".enc"
+                    else file.read_bytes()
+                )
+            # Fragmented MP4 on stdout avoids any decrypted preview file on disk.
+            result = subprocess.run(
+                [
+                    str(FFMPEG),
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-threads",
+                    "2",
+                    "-fflags",
+                    "+genpts+discardcorrupt",
+                    "-protocol_whitelist",
+                    "pipe",
+                    "-f",
+                    "mov",
+                    "-i",
+                    "pipe:0",
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0?",
+                    "-vf",
+                    "scale='min(960,iw)':-2,setsar=1",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-threads",
+                    "2",
+                    "-crf",
+                    "24",
+                    "-maxrate",
+                    "1500k",
+                    "-bufsize",
+                    "3M",
+                    "-g",
+                    "30",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "44100",
+                    "-b:a",
+                    "96k",
+                    "-movflags",
+                    "+frag_keyframe+empty_moov+default_base_moof",
+                    "-f",
+                    "mp4",
+                    "pipe:1",
+                ],
+                input=raw,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=240,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                check=True,
+            )
+            return Response(result.stdout, media_type="video/mp4")
+        except (subprocess.SubprocessError, vault.InvalidTag):
+            raise HTTPException(
+                409, "Unable to prepare compatibility playback."
+            ) from None
+        finally:
+            conversion.release()
+
     @app.get("/api/media/{clip}/{kind}")
     def media(
         request: Request,
         clip: int,
         kind: Literal["video", "thumb"],
         download: bool = False,
+        compatible: bool = False,
     ):
         row = s.rows("SELECT * FROM clips WHERE id=?", (clip,))
         if row:
@@ -414,6 +512,8 @@ def build(engine: Engine, lan_host=""):
             if file.is_file():
                 if kind == "video":
                     security.playback(request, clip, download)
+                    if compatible and not download:
+                        return compatibility(file)
                 if file.suffix == ".enc":
                     return vault.serve(s, file, request, kind == "video", download)
                 return FileResponse(file, filename=file.name if download else None)

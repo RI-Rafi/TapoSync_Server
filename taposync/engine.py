@@ -17,7 +17,8 @@ def spawn(fun, *args):
 class Engine:
     def __init__(self, store):
         self.s = store
-        self.cloud = Cloud(store)
+        self.clouds = {p: Cloud(store, p) for p in ("drive", "mega")}
+        self.transfer = threading.Lock()
         self.shutdown = threading.Event()
         self.workers = {}
         self.state = {}
@@ -33,7 +34,10 @@ class Engine:
                 f"Recorder was offline for about {self.started - previous} seconds. Check recordings for gaps.",
             )
         self.s.log("system", "TapoSync started. Checking unfinished recordings.")
-        self.threads = [spawn(self.manage), spawn(self.cloud_loop)]
+        self.threads = [
+            spawn(self.manage),
+            *(spawn(self.cloud_loop, c) for c in self.clouds.values()),
+        ]
 
     def stop(self):
         self.shutdown.set()
@@ -42,7 +46,8 @@ class Engine:
         deadline = time.time() + 15
         for thread in self.threads + [t for _, t, _ in list(self.workers.values())]:
             thread.join(max(0, deadline - time.time()))
-        self.cloud.close()
+        for c in self.clouds.values():
+            c.close()
 
     def camera_loop(self, cid, cfg, stop):
         last = self.s.get("last:" + cid, 0)
@@ -66,6 +71,11 @@ class Engine:
                     last = kwargs["last"]
                     self.s.set("last:" + cid, last)
 
+        if cfg.source == "direct":
+            from .autosync import run
+
+            run(self.s, cid, cfg, stop, report, self.transfer)
+            return
         while not self.shutdown.is_set() and not stop.is_set():
             try:
                 self.s.root()
@@ -99,6 +109,14 @@ class Engine:
 
     def recover(self):
         root = self.s.root()
+        from .autosync import recover_sd
+
+        try:
+            recover_sd(self.s)
+        except Exception as exc:
+            self.s.log(
+                "warning", f"Check interrupted SD import ({type(exc).__name__})."
+            )
         for cid in self.s.cameras():
             for partial in (root / cid / "inbox").glob("*.upload"):
                 if partial.resolve().is_relative_to(root.resolve()):
@@ -165,7 +183,9 @@ class Engine:
                             if ident != prev:
                                 stop.set()
                             continue
-                    if cfg.enabled and cfg.source != "direct":
+                    if (cfg.enabled and cfg.source != "direct") or (
+                        cfg.source == "direct" and self.s.get("auto:" + cid)
+                    ):
                         stop = threading.Event()
                         self.workers[cid] = (
                             stop,
@@ -174,6 +194,7 @@ class Engine:
                         )
                 if now - last >= 10:
                     self.s.set("heartbeat", now)
+                    self.s.run("DELETE FROM sd_saved WHERE start<?", (now - 33 * DAY,))
                     self.s.cleanup(now)
                     self.s.run("DELETE FROM events WHERE ts<?", (now - 60 * DAY,))
                     for r in self.s.rows("""SELECT id,path FROM clips WHERE local=0 AND pin=0
@@ -192,22 +213,22 @@ class Engine:
                     self.errors["disk"] = time.time()
             self.shutdown.wait(1)
 
-    def cloud_loop(self):
+    def cloud_loop(self, cloud):
         delay = 5
         while not self.shutdown.is_set():
             try:
-                wait = self.cloud.tick()
+                wait = cloud.tick()
                 if delay > 5:
-                    self.s.log("recovery", "Cloud worker recovered.")
+                    self.s.log("recovery", f"{cloud.provider} cloud worker recovered.")
                 delay = 5
             except Exception as e:  # noqa: BLE001 - supervisor logs the fault and retries the worker
-                self.cloud.state["status"] = "Retrying"
-                if self.cloud.backend and self.cloud.backend.process.poll() is not None:
-                    self.cloud.close()
+                cloud.state["status"] = "Retrying"
+                if cloud.backend and cloud.backend.process.poll() is not None:
+                    cloud.close()
                 if delay == 5:
                     self.s.log(
                         "warning",
-                        f"Cloud unavailable ({type(e).__name__}). Upload queue retained.",
+                        f"{cloud.provider} cloud unavailable ({type(e).__name__}). Upload queue retained.",
                     )
                 wait = delay
                 delay = min(delay * 2, 120)

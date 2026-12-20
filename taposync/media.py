@@ -46,7 +46,7 @@ def ffmpeg(*args, timeout=120):
     return result.stdout
 
 
-def analyse(path, thumb, sensitivity):
+def analyse(path, thumb, sensitivity, delayed=False):
     # Decode twice per second at most for the comparison. A global exposure
     # transition is treated as motion, favouring evidence retention.
     prev = None
@@ -62,20 +62,21 @@ def analyse(path, thumb, sensitivity):
         video.codec_context.thread_count = 2
         length = (media.duration or 0) / av.time_base
         next_frame = -1
-        saved = False
+        preview = None
+        origin = None
+        ready = False
         for frame in media.decode(video):
-            t = frame.time or 0
-            if t < next_frame:
+            if origin is None:
+                origin = frame.time or 0
+            t = (frame.time or 0) - origin
+            if not ready:
+                preview = frame
+                ready = not delayed or t >= 5
+            if motion and ready:
+                break
+            if t < next_frame or motion:
                 continue
             next_frame = t + 0.5
-            if not saved:
-                w = 480
-                frame.reformat(
-                    width=w,
-                    height=max(2, int(w * frame.height / frame.width)),
-                    format="rgb24",
-                ).to_image().save(thumb, "JPEG", quality=78)
-                saved = True
             small = frame.reformat(width=96, height=54, format="gray").to_image()
             if prev is not None:
                 diff = ImageChops.difference(prev, small).histogram()
@@ -83,10 +84,16 @@ def analyse(path, thumb, sensitivity):
                     0.001 + 0.04 * (100 - sensitivity) / 100
                 ):
                     motion = True
-                    break
+                    if ready:
+                        break
             prev = small
-        if not saved or length <= 0:
+        if preview is None or length <= 0:
             raise ValueError("No playable frames")
+        preview.reformat(
+            width=480,
+            height=max(2, int(480 * preview.height / preview.width)),
+            format="rgb24",
+        ).to_image().save(thumb, "JPEG", quality=78)
     return length, motion
 
 
@@ -145,7 +152,12 @@ def finish(store, cid, path, start, cfg, event=False):
         if not encrypted:
             tmp.replace(out)
     try:
-        length, motion = analyse(tmp if encrypted else out, preview, cfg.sensitivity)
+        length, motion = analyse(
+            tmp if encrypted else out,
+            preview,
+            cfg.sensitivity,
+            bool(re.search(r"\bC210\b", cfg.model, re.I)),
+        )
         if encrypted:
             seal(store, preview, thumb)
             seal(store, tmp, out)

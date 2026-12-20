@@ -301,6 +301,7 @@ const actions = {
   settings: "Apply storage settings",
   cameras: "Save camera settings",
   pin: "Change clip protection",
+  automatic: "Confirm automatic downloads",
   remote: "Enable Remote Tapo",
   link: "Connect cloud account",
   unlink: "Disconnect cloud account",
@@ -308,9 +309,11 @@ const actions = {
 export function Confirm({ request, close, api, tell, lock }) {
   const [error, fail] = useState(""),
     [busy, wait] = useState(false);
-  const action = request.url.startsWith("security/")
-    ? request.url.split("/")[1]
-    : request.url.split("/")[0];
+  const action = request.url.startsWith("remote/automatic/")
+    ? "automatic"
+    : request.url.startsWith("security/")
+      ? request.url.split("/")[1]
+      : request.url.split("/")[0];
   const changing = action === "password";
   async function submit(e) {
     e.preventDefault();

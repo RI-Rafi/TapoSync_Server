@@ -56,7 +56,42 @@ class Camera(BaseModel):
         )
 
 
+class AccountLimit(BaseModel):
+    cloud_gb: float = Field(ge=0.5, le=100000)
+    cloud_reserve: float = Field(default=2, ge=0.1, le=1000)
+    purge: bool = False
+
+
 class Settings(BaseModel):
+    routes: dict[str, Literal["drive", "mega", "none"]] = Field(default_factory=dict)
+    accounts: dict[Literal["drive", "mega"], AccountLimit] = Field(default_factory=dict)
+
+    def destination(self, cid):
+        return self.routes.get(cid, self.provider)
+
+    def account(self, p):
+        if p in self.accounts:
+            return self.accounts[p]
+        if p == self.provider:
+            return AccountLimit(
+                cloud_gb=self.cloud_gb,
+                cloud_reserve=self.cloud_reserve,
+                purge=self.purge,
+            )
+        return AccountLimit(cloud_gb=15 if p == "drive" else 20)
+
+    def active(self, p, cameras):
+        return p in ("drive", "mega") and any(
+            self.destination(cid) == p and cam.mode != "off"
+            for cid, cam in cameras.items()
+        )
+
+    def route_sql(self):
+        return (
+            "p.provider=coalesce((SELECT value FROM json_each(?) WHERE key=c.cam),?)",
+            (json.dumps(self.routes), self.provider),
+        )
+
     archive: str
     local_gb: float = Field(default=55, ge=1, le=100000)
     reserve: float = Field(default=3, ge=0.1, le=10000)
@@ -107,6 +142,7 @@ class Store:
               state TEXT,attempt INTEGER DEFAULT 0,retry INTEGER DEFAULT 0,
               PRIMARY KEY(clip,provider));
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,ts INTEGER,cam TEXT,kind TEXT,msg TEXT);
+            CREATE TABLE IF NOT EXISTS sd_saved(cam TEXT,start INTEGER,PRIMARY KEY(cam,start));
             CREATE TABLE IF NOT EXISTS imported(cam TEXT,source TEXT,PRIMARY KEY(cam,source));
             """)
         if not self.get("installation"):
@@ -215,11 +251,12 @@ class Store:
             target = min(cfg.local_gb * GB, free + used) - cfg.reserve * GB - incoming
             oldest = min(c.days for c in cams.values()) * DAY
             # Before expiry, evict cloud-verified or local-only clips first.
+            route, params = cfg.route_sql()
             rows = self.rows(
-                """SELECT c.*,coalesce(p.state,'') as backup FROM clips c
-                LEFT JOIN copies p ON c.id=p.clip AND p.provider=?
+                f"""SELECT c.*,coalesce(p.state,'') as backup FROM clips c
+                LEFT JOIN copies p ON c.id=p.clip AND {route}
                 WHERE local=1 AND pin=0 AND (start<=? OR ?) ORDER BY start""",
-                (cfg.provider, now - oldest, used > target),
+                (*params, now - oldest, used > target),
             )
             pending = []
             removed = 0
@@ -242,7 +279,7 @@ class Store:
                 if used <= target and row["start"] + cam.days * DAY > now:
                     continue
                 if (
-                    cfg.provider != "none"
+                    cfg.destination(row["cam"]) != "none"
                     and cam.needs_cloud(row, now)
                     and row["backup"] not in ("ok", "expired")
                 ):

@@ -1,5 +1,6 @@
 """Manual SD imports. Each remote login belongs to one local dashboard session."""
 
+import json
 import re
 import secrets
 import tempfile
@@ -12,7 +13,7 @@ from fastapi import HTTPException, Request
 from .media import finish
 from .relay import MAX_BYTES, MAX_SECONDS, Notice, Trial, explain
 from .security import machine_only
-from .store import DAY, GB, key_for
+from .store import DAY, GB, key_for, protect
 
 
 class Connection:
@@ -46,7 +47,7 @@ def model_code(model):
     return match.group(0) if match else model.upper()
 
 
-def check_target(store, cid, clip, model):
+def check_target(store, cid, clip, model, automatic=False):
     cfg = store.cameras().get(cid)
     if not cfg or cfg.source != "direct" or model_code(cfg.model) != model_code(model):
         raise Notice("Choose a camera configured for Remote Tapo in Cameras.")
@@ -64,6 +65,8 @@ def check_target(store, cid, clip, model):
         for ext in (".mp4", ".mp4.enc")
     ):
         raise Notice("That start time already exists in this archive.")
+    if automatic:
+        return cfg
     used, free = store.storage()
     settings = store.settings
     if min(settings.local_gb * GB - used, free) - settings.reserve * GB < MAX_BYTES * 4:
@@ -73,7 +76,7 @@ def check_target(store, cid, clip, model):
     return cfg
 
 
-def install_remote(app, security, store, transfer):
+def install_remote(app, security, store, transfer, engine):
     def session(request):
         machine_only(request)
         if not security.authenticate(request):
@@ -94,6 +97,63 @@ def install_remote(app, security, store, transfer):
             if "remote" not in current:
                 current["remote"] = Connection()
             return current["remote"].show()
+
+    @app.post("/api/remote/automatic/{cid}")
+    def automatic(request: Request, cid: str, data: dict):
+        machine_only(request)
+        security.confirm(request, data)
+        cam = store.cameras().get(cid)
+        if not cam or cam.source != "direct" or type(data.get("enabled")) is not bool:
+            raise HTTPException(400, "Choose a Remote Tapo camera.")
+        with security.lock:
+            current = session(request)
+            key = "auto:" + cid
+            if data["enabled"]:
+                conn = current.get("remote")
+                if not conn or not conn.lock.acquire(False):
+                    raise HTTPException(
+                        409, "Connect to Tapo and select a camera first."
+                    )
+                try:
+                    i = conn.view.get("camera")
+                    if (
+                        i is None
+                        or data.get("camera") != i
+                        or not conn.client.selected
+                        or data.get("selection") != conn.view.get("selection")
+                    ):
+                        raise HTTPException(
+                            409,
+                            "Select the camera again before enabling automatic downloads.",
+                        )
+                    if model_code(conn.view["devices"][i]["model"]) != model_code(
+                        cam.model
+                    ):
+                        raise HTTPException(400, "Camera models must match.")
+                    t = conn.client
+                    saved = {
+                        "region": t.base,
+                        "token": t.transport.token,
+                        "terminal": t.transport.terminal_uuid,
+                        "device": t.selected["deviceId"],
+                        "model": model_code(cam.model),
+                    }
+                    store.set(key, protect(json.dumps(saved).encode()))
+                finally:
+                    conn.lock.release()
+            else:
+                store.run("DELETE FROM config WHERE k=?", (key,))
+            worker = engine.workers.get(cid)
+            if worker:
+                worker[0].set()
+        store.log(
+            "settings",
+            "Automatic SD downloads enabled."
+            if data["enabled"]
+            else "Automatic SD downloads disabled. Saved session removed.",
+            cid,
+        )
+        return {"ok": True}
 
     @app.post("/api/remote/{action}")
     def call(request: Request, action: str, data: dict):
@@ -154,6 +214,7 @@ def install_remote(app, security, store, transfer):
                     **conn.view,
                     "step": "dates",
                     "camera": i,
+                    "selection": secrets.token_hex(12),
                     "zone": zone,
                     "dates": t.dates,
                 }
@@ -201,7 +262,7 @@ def install_remote(app, security, store, transfer):
                     conn.view = {k: v for k, v in conn.view.items() if k != "saved"}
                     progress(1, "Contacting camera")
                     with tempfile.TemporaryDirectory(
-                        prefix="TapoSync-SD-"
+                        prefix="TapoSync-SD-" + store.installation + "-"
                     ) as directory:
                         t.folder = Path(directory)
                         result = t.download(index, progress)
@@ -218,6 +279,10 @@ def install_remote(app, security, store, transfer):
                             )
                         active()
                         finish(store, cid, result["path"], clip.start, cfg, event=True)
+                        store.run(
+                            "INSERT OR IGNORE INTO sd_saved VALUES(?,?)",
+                            (cid, clip.start),
+                        )
                     row = store.rows(
                         "SELECT id FROM clips WHERE cam=? AND start=? AND local=1",
                         (cid, clip.start),

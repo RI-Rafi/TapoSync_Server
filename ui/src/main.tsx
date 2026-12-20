@@ -254,7 +254,7 @@ const note = (
   <div className="hint">
     <CircleHelp />
     Save this source, then open Remote Tapo on the recorder laptop to select SD
-    recordings. The hourly schedule applies only to Export folder.
+    recordings or enable automatic downloads. Set hourly limits in Bandwidth.
   </div>
 );
 function CameraForm({ camera, close, save }) {
@@ -547,8 +547,8 @@ function Graph({ camera, save, compact = false }) {
             <CircleHelp />
             Each point sets a maximum for one hour on the recorder clock. Daily
             settings apply every day until a separate weekend schedule is saved.
-            The graph limits reads from the export folder. It cannot limit Tapo
-            app downloads or a live stream.
+            Zero pauses reads. Limits apply to automatic SD downloads and
+            watched folders. Manual transfers and live streams are unaffected.
           </div>
         </>
       )}
@@ -556,7 +556,15 @@ function Graph({ camera, save, compact = false }) {
   );
 }
 function Card({ c, edit, play }) {
-  const ready = ["Recording", "Idle", "Importing"].includes(c.status);
+  const ready = [
+    "Recording",
+    "Idle",
+    "Importing",
+    "Waiting for events",
+    "Checking SD card",
+    "Downloading",
+    "Checking recording",
+  ].includes(c.status);
   return (
     <section className={"camera " + (ready ? "ok" : "")}>
       <div className="picture">
@@ -613,8 +621,11 @@ function Card({ c, edit, play }) {
 }
 function Usage({ st, go }) {
   const s = st.settings,
-    p = s.provider,
-    linked = p !== "none" && st.linked.includes(p);
+    active = Object.keys(st.clouds).filter((p) =>
+      st.cameras.some(
+        (c) => c.mode !== "off" && (s.routes[c.id] ?? s.provider) === p,
+      ),
+    );
   return (
     <section className="usage panel">
       <div className="row">
@@ -627,9 +638,12 @@ function Usage({ st, go }) {
           <ArrowUpRight />
         </button>
       </div>
-      {["Local disk", linked ? providers[p] : "Cloud backup"].map((n, i) => {
-        let used = i ? st.cloud.used || 0 : st.used,
-          limit = i ? s.cloud_gb : s.local_gb;
+      {["disk", ...(active.length ? active : ["none"])].map((p, i) => {
+        const linked = st.linked.includes(p),
+          n = i ? (p === "none" ? "Cloud backup" : providers[p]) : "Local disk",
+          worker = st.clouds[p] || {};
+        let used = i ? worker.used || 0 : st.used,
+          limit = i ? (s.accounts[p]?.cloud_gb ?? s.cloud_gb) : s.local_gb;
         return (
           <div key={n} className="usageblock">
             <div className="inline">
@@ -640,8 +654,8 @@ function Usage({ st, go }) {
                 <h3>{n}</h3>
                 <small>
                   {i
-                    ? st.cloud.status +
-                      (st.cloud.queue ? " · " + st.cloud.queue + " queued" : "")
+                    ? worker.status +
+                      (worker.queue ? " · " + worker.queue + " queued" : "")
                     : st.free < 0
                       ? "Drive unavailable"
                       : s.reserve + " GB reserved"}
@@ -768,7 +782,7 @@ function ImportEvent({ cameras, close, done }) {
         </Field>
         <small>
           Manual imports transfer immediately. The hourly schedule applies to
-          watched folders only.
+          automatic SD transfers and watched folders.
         </small>
         {error && <div className="hint amber">{error}</div>}
         <button className="primary" disabled={!file || busy}>
@@ -779,6 +793,99 @@ function ImportEvent({ cameras, close, done }) {
     </Modal>
   );
 }
+function RecordingPlayer({ clip }) {
+  const [source, setSource] = useState("");
+  const [error, setError] = useState("");
+  const [retry, reload] = useState(0);
+  const [compatible, convert] = useState(false);
+  const url =
+    "/api/media/" + clip.id + "/video" + (compatible ? "?compatible=true" : "");
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl = "";
+    setError("");
+    setSource("");
+    (async () => {
+      try {
+        // Read short clips once. A browser range retry can otherwise lose its
+        // backing file when retention rotates during playback.
+        const response = await fetch(url, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok)
+          throw Error(
+            (await response.json().catch(() => ({}))).detail ||
+              "The recording is unavailable. Refresh Recordings and try again.",
+          );
+        const size = Number(response.headers.get("Content-Length"));
+        if (!compatible && size > 128 * 1024 * 1024) {
+          await response.body?.cancel();
+          if (!controller.signal.aborted) setSource(url);
+          return;
+        }
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        if (!blob.size || (size && blob.size !== size))
+          throw Error("The recording was interrupted. Try loading it again.");
+        objectUrl = URL.createObjectURL(blob.slice(0, blob.size, "video/mp4"));
+        setSource(objectUrl);
+      } catch (e) {
+        if (!controller.signal.aborted) setError(e.message);
+      }
+    })();
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [url, retry]);
+  return (
+    <>
+      <div style={{ minHeight: 150 }}>
+        {source ? (
+          <video
+            key={source}
+            controls
+            autoPlay
+            playsInline
+            preload="auto"
+            src={source}
+            onError={() =>
+              compatible
+                ? setError("Unable to decode the recording. Try Save clip.")
+                : convert(true)
+            }
+            onEnded={(e) => {
+              if (
+                clip.seconds &&
+                e.currentTarget.currentTime + 1 < clip.seconds
+              )
+                setError("Playback stopped early. Try compatibility playback.");
+            }}
+          />
+        ) : (
+          !error && (
+            <p>
+              {compatible
+                ? "Preparing compatibility playback…"
+                : "Loading recording…"}
+            </p>
+          )
+        )}
+        {error && (
+          <div className="hint amber">
+            {error}
+            <button onClick={() => reload((n) => n + 1)}>Retry</button>
+          </div>
+        )}
+      </div>
+      <button style={{ marginRight: 8 }} onClick={() => convert(!compatible)}>
+        {compatible ? "Play original" : "Compatibility playback"}
+      </button>
+    </>
+  );
+}
+
 function Archive({ st, save, play }) {
   const [cam, set] = useState(""),
     [day, date] = useState(""),
@@ -864,7 +971,9 @@ function Archive({ st, save, play }) {
                 <small>
                   {st.cameras.find((c) => c.id === r.cam)?.name} ·{" "}
                   {Math.round(r.seconds)}s {r.motion ? " · Motion" : ""}
-                  {r.backup === "ok" ? " · Backed up" : ""}
+                  {r.backup === "ok"
+                    ? " · " + providers[r.backup_provider]
+                    : ""}
                 </small>
               </div>
               <button
@@ -898,11 +1007,33 @@ function Archive({ st, save, play }) {
   );
 }
 function Storage({ st, save, cloud, go, edit }) {
-  const [cfg, set] = useState(st.settings),
+  const [cfg, set] = useState(() => {
+      const s = st.settings;
+      const accounts = {
+        drive: { cloud_gb: 15, cloud_reserve: 2, purge: false },
+        mega: { cloud_gb: 20, cloud_reserve: 2, purge: false },
+        ...s.accounts,
+      };
+      if (s.provider !== "none" && !s.accounts[s.provider])
+        accounts[s.provider] = {
+          cloud_gb: s.cloud_gb,
+          cloud_reserve: s.cloud_reserve,
+          purge: s.purge,
+        };
+      return { ...s, accounts };
+    }),
     [account, put] = useState({ user: "", password: "" });
   const f = form(cfg, set),
-    a = form(account, put),
-    p = cfg.provider;
+    a = form(account, put);
+  const [p, providerTab] = useState(
+    st.settings.provider === "none" ? "drive" : st.settings.provider,
+  );
+  const limit = form(cfg.accounts[p], (update) =>
+    set((prev) => ({
+      ...prev,
+      accounts: { ...prev.accounts, [p]: update(prev.accounts[p]) },
+    })),
+  );
   const [busy, wait] = useState(false);
   const [personal, setPersonal] = useState(true);
   const [clientFile, setClientFile] = useState<File | null>(null);
@@ -958,8 +1089,15 @@ function Storage({ st, save, cloud, go, edit }) {
           onSubmit={(e) => {
             e.preventDefault();
             if (
-              (!cfg.purge ||
-                st.settings.purge ||
+              (!cloud ||
+                !["drive", "mega"].some(
+                  (k) =>
+                    cfg.accounts[k]?.purge &&
+                    !(
+                      st.settings.accounts[k]?.purge ??
+                      (st.settings.provider === k && st.settings.purge)
+                    ),
+                ) ||
                 confirm(
                   "Permanently delete eligible, unprotected TapoSync cloud clips as they expire or storage fills?",
                 )) &&
@@ -967,12 +1105,56 @@ function Storage({ st, save, cloud, go, edit }) {
                 "Apply storage limits? Oldest unprotected clips can be removed when limits are reached.",
               )
             )
-              save("settings", cfg);
+              save(
+                "settings",
+                cloud
+                  ? { ...cfg, ...(cfg.accounts[cfg.provider] || {}) }
+                  : {
+                      ...st.settings,
+                      archive: cfg.archive,
+                      local_gb: cfg.local_gb,
+                      reserve: cfg.reserve,
+                    },
+              );
           }}
         >
           {cloud ? (
             <>
-              <Field name="Active provider">
+              <h3>Camera assignments</h3>
+              {f.select("provider", "Default destination", providers)}
+              {st.cameras.map((c) => (
+                <Field
+                  name={
+                    title(c) + (c.mode === "off" ? " · Local only mode" : "")
+                  }
+                  key={c.id}
+                >
+                  <select
+                    value={cfg.routes[c.id] ?? ""}
+                    onChange={(e) => {
+                      const routes = { ...cfg.routes };
+                      if (e.target.value) routes[c.id] = e.target.value;
+                      else delete routes[c.id];
+                      set({ ...cfg, routes });
+                    }}
+                  >
+                    <option value="">
+                      Use default · {providers[cfg.provider]}
+                    </option>
+                    {Object.keys(providers).map((k) => (
+                      <option key={k} value={k}>
+                        {providers[k]}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              ))}
+              <small>
+                Choose the same account for shared backups or separate accounts
+                for each camera. Local only mode overrides this assignment.
+              </small>
+              <h3>Account settings</h3>
+              <Field name="Manage account">
                 <select
                   value={p}
                   onChange={(e) => {
@@ -980,15 +1162,10 @@ function Storage({ st, save, cloud, go, edit }) {
                     put({ user: "", password: "" });
                     setClientFile(null);
                     setClientError("");
-                    set({
-                      ...cfg,
-                      provider: id,
-                      cloud_gb: id === "drive" ? 15 : 20,
-                      purge: false,
-                    });
+                    providerTab(id);
                   }}
                 >
-                  {Object.keys(providers).map((k) => (
+                  {["drive", "mega"].map((k) => (
                     <option key={k} value={k}>
                       {providers[k]}
                     </option>
@@ -1093,10 +1270,10 @@ function Storage({ st, save, cloud, go, edit }) {
                     </div>
                   )}
                   <div className="two">
-                    {f.text("cloud_gb", "Cloud limit (GB)", "", "number")}
-                    {f.text("cloud_reserve", "Reserve (GB)", "", "number")}
+                    {limit.text("cloud_gb", "Cloud limit (GB)", "", "number")}
+                    {limit.text("cloud_reserve", "Reserve (GB)", "", "number")}
                   </div>
-                  {f.toggle(
+                  {limit.toggle(
                     "purge",
                     "Automatic cloud cleanup",
                     "Permanently remove expired or oldest eligible TapoSync files. Unrelated files are never targeted.",
@@ -1104,9 +1281,9 @@ function Storage({ st, save, cloud, go, edit }) {
                 </>
               )}
               <small>
-                Uploads pause at the limit if cleanup is off. One account is
-                active at a time. Switching providers leaves other copies
-                untouched.
+                Each account has its own limit and cleanup policy. Changing
+                assignments leaves previous copies in place. Eligible local
+                footage can upload to the new account.
               </small>
             </>
           ) : (
@@ -1135,15 +1312,30 @@ function Storage({ st, save, cloud, go, edit }) {
         <Usage st={st} go={go} />
         <section className="panel">
           <h2>Camera policies</h2>
-          {cloud && st.cloud.last > 0 && (
-            <small>Last verified upload · {when(st.cloud.last)}</small>
-          )}
+          {cloud &&
+            Object.keys(st.clouds).map(
+              (p) =>
+                st.clouds[p].last > 0 && (
+                  <small key={p}>
+                    {providers[p]} · Last upload {when(st.clouds[p].last)}
+                  </small>
+                ),
+            )}
           {st.cameras.map((c) => (
             <button key={c.id} className="policy" onClick={() => edit(c)}>
               <span>
                 {title(c)}
                 <small>
-                  {cloud ? modes[c.mode] + " · " : ""}
+                  {cloud
+                    ? providers[
+                        c.mode === "off"
+                          ? "none"
+                          : (st.settings.routes[c.id] ?? st.settings.provider)
+                      ] +
+                      " · " +
+                      modes[c.mode] +
+                      " · "
+                    : ""}
                   {c.days} days
                   {cloud && c.mode === "hybrid"
                     ? " · " + c.recent + "h continuous"
@@ -1371,7 +1563,7 @@ function App({ lock }) {
                     "Configure sources, audio and retention.",
                     "Browse, play and protect footage.",
                     "Set the hourly transfer limit for each camera.",
-                    "Choose one destination for off-site copies.",
+                    "Assign each camera to a linked account and manage storage limits.",
                     "Manage recording space on this Windows host.",
                     "Recent connectivity, recording and storage events.",
                     "Recorder health and storage.",
@@ -1417,7 +1609,9 @@ function App({ lock }) {
                   <small className="caption">
                     {c.source === "folder"
                       ? "Export folder · " + c.status
-                      : "Schedule inactive until an export folder is enabled"}
+                      : c.automatic
+                        ? "Remote Tapo · " + c.status
+                        : "Enable automatic downloads or an export folder first"}
                   </small>
                 </section>
                 <Usage st={st} go={go} />
@@ -1535,7 +1729,7 @@ function App({ lock }) {
       )}
       {clip && (
         <Modal name="Playback" onClose={() => play(null)}>
-          <video controls autoPlay src={"/api/media/" + clip.id + "/video"} />
+          <RecordingPlayer key={clip.id} clip={clip} />
           <a
             href={"/api/media/" + clip.id + "/video?download=true"}
             download={

@@ -112,7 +112,8 @@ class Remote:
 
 
 class Cloud:
-    def __init__(self, store):
+    def __init__(self, store, provider=None):
+        self.provider = provider
         self.s = store
         self.backend = None
         self.state = {"status": "Disconnected"}
@@ -128,7 +129,10 @@ class Cloud:
     def tick(self):
         s = self.s
         cfg = s.settings
-        p = cfg.provider
+        cams = s.cameras()
+        p = self.provider or cfg.provider
+        if self.provider and not cfg.active(p, cams):
+            p = "none"
         now = int(time.time())
         if self.backend and self.backend.provider != p:
             self.close()
@@ -148,12 +152,12 @@ class Cloud:
             if self.free is None:
                 raise ValueError("Cannot check quota")
             self.refresh = now + 60
-        cams = s.cameras()
+        limit = cfg.account(p)
         used = s.rows(
             "SELECT coalesce(sum(size),0) AS n FROM copies WHERE provider=? AND state='ok'",
             (p,),
         )[0]["n"]
-        headroom = min(cfg.cloud_gb * GB - used, self.free) - cfg.cloud_reserve * GB
+        headroom = min(limit.cloud_gb * GB - used, self.free) - limit.cloud_reserve * GB
         self.state = {
             "status": "Connected",
             "used": used,
@@ -167,10 +171,14 @@ class Cloud:
            (p.state='retry' AND p.retry<=?)) ORDER BY c.start DESC""",
             (p, now),
         )
-        queue = [r for r in queue if cams[r["cam"]].needs_cloud(r, now)]
+        queue = [
+            r
+            for r in queue
+            if cfg.destination(r["cam"]) == p and cams[r["cam"]].needs_cloud(r, now)
+        ]
         self.state["queue"] = len(queue)
         needed = queue[0]["size"] if queue else 0
-        if cfg.purge and (headroom < needed or now >= self.next_scan):
+        if limit.purge and (headroom < needed or now >= self.next_scan):
             # Keep motion events in Hybrid when capacity forces early pruning.
             rows = s.rows(
                 """SELECT c.*,p.remote,p.identity FROM clips c JOIN copies p
@@ -184,7 +192,11 @@ class Cloud:
                 ordinary = cam.mode == "hybrid" and not r["motion"]
                 return (0 if expired else 1 if ordinary else 2, r["start"])
 
-            candidates = [r for r in rows if cams[r["cam"]].mode != "off"]
+            candidates = [
+                r
+                for r in rows
+                if cfg.destination(r["cam"]) == p and cams[r["cam"]].mode != "off"
+            ]
             candidates.sort(key=priority)
             for r in candidates:
                 if priority(r)[0] != 0 and headroom >= needed:
@@ -194,6 +206,7 @@ class Cloud:
                 with s.cloud_guard:
                     if (
                         s.settings != cfg
+                        or s.cameras()[r["cam"]] != cams[r["cam"]]
                         or s.rows("SELECT pin FROM clips WHERE id=?", (r["id"],))[0][
                             "pin"
                         ]
@@ -213,6 +226,8 @@ class Cloud:
             self.state["status"] = "Quota reached"
             return 15
         r = queue[0]
+        if s.settings != cfg or s.cameras()[r["cam"]] != cams[r["cam"]]:
+            return 1
         remote = self.path(r)
         try:
             identity = self.backend.upload(s.root(), r, remote)

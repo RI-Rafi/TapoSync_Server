@@ -182,3 +182,78 @@ def test_login_region():
     ):
         with pytest.raises(RuntimeError):
             validate_region(bad)
+
+
+def test_automatic_after_restart(dashboard, monkeypatch):
+    import threading
+    from taposync.autosync import Sync
+    from taposync.store import reveal
+
+    s, c, login, post, info = dashboard
+    selected = c.get("/api/remote").json()
+    command = dict(enabled=True, camera=0, selection=selected["selection"])
+    assert post("automatic/camera-2", **command).status_code == 401
+    command["confirmPassword"] = login["password"]
+    assert post("automatic/camera-2", **command).is_success
+    assert c.get("/api/state").json()["cameras"][1]["automatic"]
+    assert c.post("/api/logout", json={}).is_success
+    attempts = []
+
+    def download(self, base, device, start, end, out, progress):
+        assert self.token == device["deviceId"] and callable(self.pace)
+        attempts.append(start)
+        if len(attempts) == 1:
+            raise ConnectionError("outage")
+        ffmpeg(
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=8000",
+            "-t",
+            3,
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-f",
+            "mpegts",
+            out,
+        )
+        return Path(out).stat().st_size
+
+    monkeypatch.setattr(TapoCloud, "download_recording", download)
+    for i in range(3):
+        db = Store(s.home)
+        try:
+            blob = db.get("auto:camera-2")
+            creds = json.loads(reveal(blob))
+            assert set(creds) == {"region", "token", "terminal", "device", "model"}
+            assert creds["token"].encode() not in blob
+            cfg = db.cameras()["camera-2"]
+            task = Sync(
+                db,
+                "camera-2",
+                cfg,
+                threading.Event(),
+                lambda *a, **kw: None,
+                threading.Lock(),
+            )
+            if i == 0:
+                with pytest.raises(ConnectionError):
+                    task.cycle()
+                assert not db.rows("SELECT id FROM clips")
+            else:
+                task.cycle()
+        finally:
+            db.db.close()
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert len(s.rows("SELECT id FROM clips")) == 1
+    assert c.post("/api/login", json=login).is_success
+    assert post(
+        "automatic/camera-2", enabled=False, confirmPassword=login["password"]
+    ).is_success
+    assert not s.get("auto:camera-2")
