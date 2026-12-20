@@ -21,6 +21,7 @@ class Engine:
         self.transfer = threading.Lock()
         self.shutdown = threading.Event()
         self.workers = {}
+        self.previews = {}
         self.state = {}
         self.threads = []
         self.started = int(time.time())
@@ -80,7 +81,7 @@ class Engine:
             try:
                 self.s.root()
                 if cfg.source == "live":
-                    live(self.s, cid, cfg, stop, report)
+                    live(self.s, cid, cfg, stop, report, self.previews)
                     if not stop.is_set():
                         raise OSError("Source closed")
                 elif cfg.source == "folder":
@@ -173,7 +174,7 @@ class Engine:
                 now = int(time.time())
                 cams = self.s.cameras()
                 for cid, cfg in cams.items():
-                    ident = cfg.model_dump_json(exclude={"schedule", "weekend"})
+                    ident = cfg.worker_config()
                     if cid in self.workers:
                         stop, worker, prev = self.workers[cid]
                         if not worker.is_alive():

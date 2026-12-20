@@ -51,6 +51,7 @@ import "@fontsource-variable/inter";
 import "@fontsource-variable/manrope";
 import Remote from "./Remote";
 import CameraArt from "./CameraArt";
+import LiveView from "./LiveView";
 import "./style.css";
 import { Security, Gate, useAutoLock, Confirm } from "./Security";
 
@@ -78,6 +79,23 @@ const sources = {
   direct: "Remote Tapo",
   folder: "Export folder",
 };
+const palette = {
+  Mint: "#63e6b4",
+  Blue: "#70a8ff",
+  Gold: "#f3bb5e",
+  Violet: "#ad91ff",
+  Coral: "#ff8373",
+  Cyan: "#46d3ed",
+  Pink: "#f48dc1",
+  Lime: "#bbdc65",
+};
+function nextColor(cameras) {
+  const colors = Object.values(palette);
+  return (
+    colors.find((v) => !cameras.some((c) => c.color === v)) ||
+    colors[cameras.length % colors.length]
+  );
+}
 const modelDefaults = {
   name: "",
   model: "C225",
@@ -275,6 +293,31 @@ function CameraForm({ camera, close, save }) {
         <div className="two">
           {f.text("name", "Location", "Camera 1")}
           {f.text("model", "Model", "C225")}
+        </div>
+        <div className="palette" role="group" aria-label="Camera color">
+          <span>Camera color</span>
+          <div>
+            {Object.entries(palette).map(([name, color]) => (
+              <button
+                key={color}
+                type="button"
+                title={name}
+                aria-label={name}
+                aria-pressed={c.color === color}
+                style={{ backgroundColor: color }}
+                onClick={() => f.set("color", color)}
+              >
+                {c.color === color && <Check />}
+              </button>
+            ))}
+            <input
+              type="color"
+              aria-label="Custom camera color"
+              title="Custom color"
+              value={c.color}
+              onChange={(e) => f.set("color", e.target.value)}
+            />
+          </div>
         </div>
         {f.select("source", "Recording source", sources)}
         {c.source === "direct" ? (
@@ -555,7 +598,8 @@ function Graph({ camera, save, compact = false }) {
     </>
   );
 }
-function Card({ c, edit, play }) {
+function Card({ c, edit, play, overview }) {
+  const live = overview && c.source === "live";
   const ready = [
     "Recording",
     "Idle",
@@ -568,14 +612,19 @@ function Card({ c, edit, play }) {
   return (
     <section className={"camera " + (ready ? "ok" : "")}>
       <div className="picture">
-        {c.latest ? (
+        {(live ? c.enabled : c.latest) ? (
           <button
-            aria-label="Play last recording"
+            aria-label={live ? "Live view · " + c.name : "Play last recording"}
             className="poster"
-            onClick={() => play({ id: c.latest })}
+            onClick={() =>
+              play(live ? { live: c.id, name: c.name } : { id: c.latest })
+            }
           >
-            <img src={"/api/media/" + c.latest + "/thumb"} />
+            {c.latest && (
+              <img src={"/api/media/" + c.latest + "/thumb"} alt="" />
+            )}
             <Play />
+            {live && <span className="live-label">Live view</span>}
           </button>
         ) : (
           <CameraArt round={c.model === "C210"} uid={c.id} />
@@ -590,7 +639,10 @@ function Card({ c, edit, play }) {
             <i />
             {c.status}
           </div>
-          <h2>{c.name}</h2>
+          <h2>
+            <i className="camera-dot" style={{ background: c.color }} />
+            {c.name}
+          </h2>
           <div className="muted model">Tapo {c.model}</div>
           <div className="inline source">
             {c.source === "live" ? (
@@ -619,12 +671,56 @@ function Card({ c, edit, play }) {
     </section>
   );
 }
+function StorageBar({ cameras, provider, worker, used, limit }) {
+  const parts = cameras
+    .map((c) => ({
+      ...c,
+      size: provider === "disk" ? c.size : worker.byCamera[c.id] || 0,
+    }))
+    .filter((c) => c.size > 0);
+  return (
+    <>
+      <div className="row number">
+        <span>
+          <b>{bytes(used)}</b> / {limit} GB
+        </span>
+        <span>{Math.round((used * 100) / 1e9 / limit)}%</span>
+      </div>
+      <div className="track" aria-hidden="true">
+        {parts.map((c) => (
+          <i
+            key={c.id}
+            title={c.name + " · " + bytes(c.size)}
+            style={{
+              background: c.color,
+              width: (100 * c.size) / Math.max(used, limit * 1e9) + "%",
+            }}
+          />
+        ))}
+      </div>
+      {parts.length > 0 && (
+        <ul className="storage-key">
+          {parts.map((c) => (
+            <li key={c.id}>
+              <i className="camera-dot" style={{ background: c.color }} />
+              <span title={title(c)}>{c.name}</span>
+              <span>{bytes(c.size)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
 function Usage({ st, go }) {
   const s = st.settings,
-    active = Object.keys(st.clouds).filter((p) =>
-      st.cameras.some(
-        (c) => c.mode !== "off" && (s.routes[c.id] ?? s.provider) === p,
-      ),
+    active = Object.keys(st.clouds).filter(
+      (p) =>
+        st.clouds[p].used > 0 ||
+        st.linked.includes(p) ||
+        st.cameras.some(
+          (c) => c.mode !== "off" && (s.routes[c.id] ?? s.provider) === p,
+        ),
     );
   return (
     <section className="usage panel">
@@ -642,8 +738,8 @@ function Usage({ st, go }) {
         const linked = st.linked.includes(p),
           n = i ? (p === "none" ? "Cloud backup" : providers[p]) : "Local disk",
           worker = st.clouds[p] || {};
-        let used = i ? worker.used || 0 : st.used,
-          limit = i ? (s.accounts[p]?.cloud_gb ?? s.cloud_gb) : s.local_gb;
+        const used = i ? worker.used || 0 : st.used,
+          limit = i ? worker.limit : s.local_gb;
         return (
           <div key={n} className="usageblock">
             <div className="inline">
@@ -654,7 +750,7 @@ function Usage({ st, go }) {
                 <h3>{n}</h3>
                 <small>
                   {i
-                    ? worker.status +
+                    ? (worker.status || "No account selected") +
                       (worker.queue ? " · " + worker.queue + " queued" : "")
                     : st.free < 0
                       ? "Drive unavailable"
@@ -668,21 +764,13 @@ function Usage({ st, go }) {
                 Connect cloud
               </button>
             ) : (
-              <>
-                <div className="row number">
-                  <span>
-                    <b>{bytes(used)}</b> / {limit} GB
-                  </span>
-                  <span>{Math.round((used * 100) / 1e9 / limit)}%</span>
-                </div>
-                <div className="track">
-                  <i
-                    style={{
-                      width: Math.min(100, (used * 100) / 1e9 / limit) + "%",
-                    }}
-                  />
-                </div>
-              </>
+              <StorageBar
+                cameras={st.cameras}
+                provider={p}
+                worker={worker}
+                used={used}
+                limit={limit}
+              />
             )}
           </div>
         );
@@ -1403,6 +1491,15 @@ function App({ lock }) {
   const refresh = async () => {
     try {
       const data = await api("state");
+      // Profiles created before the palette get distinct defaults without a migration.
+      const colors = Object.values(palette);
+      for (const [index, camera] of data.cameras.entries()) {
+        if (camera.color) continue;
+        const preferred = colors[index % colors.length];
+        camera.color = data.cameras.some((c) => c.color === preferred)
+          ? nextColor(data.cameras)
+          : preferred;
+      }
       set(data);
       offline(false);
     } catch (e) {
@@ -1461,7 +1558,10 @@ function App({ lock }) {
       cs[0],
     hour = new Date(st.now * 1000);
   const add = (
-    <button className="primary" onClick={() => edit(modelDefaults)}>
+    <button
+      className="primary"
+      onClick={() => edit({ ...modelDefaults, color: nextColor(cs) })}
+    >
       <Plus />
       Add camera
     </button>
@@ -1590,7 +1690,13 @@ function App({ lock }) {
           {page < 2 && (
             <div className="two cards">
               {cs.map((c) => (
-                <Card key={c.id} c={c} edit={edit} play={play} />
+                <Card
+                  key={c.id}
+                  c={c}
+                  edit={edit}
+                  play={play}
+                  overview={page === 0}
+                />
               ))}
             </div>
           )}
@@ -1727,7 +1833,12 @@ function App({ lock }) {
       {modal && (
         <CameraForm camera={modal} close={() => edit(null)} save={save} />
       )}
-      {clip && (
+      {clip?.live && (
+        <Modal name={"Live view · " + clip.name} onClose={() => play(null)}>
+          <LiveView id={clip.live} />
+        </Modal>
+      )}
+      {clip && !clip.live && (
         <Modal name="Playback" onClose={() => play(null)}>
           <RecordingPlayer key={clip.id} clip={clip} />
           <a

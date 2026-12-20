@@ -3,6 +3,7 @@ import datetime as dt
 import ipaddress
 import json
 import os
+import queue
 import re
 import secrets
 import subprocess
@@ -15,7 +16,7 @@ from typing import Literal
 import av
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -109,7 +110,19 @@ def build(engine: Engine, lan_host=""):
     def state(request: Request):
         now = int(time.time())
         cfg = s.settings
-        used, free = s.storage()
+        clouds = {
+            p: {**worker.state, "byCamera": {}, "limit": cfg.account(p).cloud_gb}
+            for p, worker in engine.clouds.items()
+        }
+        # Count verified copies even after local rotation or a route change.
+        for row in s.rows(
+            """SELECT p.provider, c.cam, sum(p.size) AS bytes
+               FROM copies p JOIN clips c ON c.id=p.clip
+               WHERE p.state='ok' GROUP BY p.provider, c.cam"""
+        ):
+            clouds[row["provider"]]["byCamera"][row["cam"]] = row["bytes"]
+        for cloud in clouds.values():
+            cloud["used"] = sum(cloud["byCamera"].values())
         cameras = []
         for cid, cam in s.cameras().items():
             rec = s.rows(
@@ -152,14 +165,14 @@ def build(engine: Engine, lan_host=""):
             "now": now,
             "started": engine.started,
             "settings": cfg,
-            "used": used,
-            "free": free,
+            "used": sum(c["size"] for c in cameras),
+            "free": s.free_space(),
             "local": local(request),
             "idle": security.idle(),
-            "cloud": engine.clouds[cfg.provider].state
+            "cloud": clouds[cfg.provider]
             if cfg.provider != "none"
             else {"status": "Disconnected"},
-            "clouds": {p: c.state for p, c in engine.clouds.items()},
+            "clouds": clouds,
             "cameras": cameras,
             "linked": [p for p in ("drive", "mega") if s.get("cloud:" + p)],
             "events": s.rows("SELECT * FROM events ORDER BY id DESC LIMIT 80"),
@@ -501,6 +514,42 @@ def build(engine: Engine, lan_host=""):
             ) from None
         finally:
             conversion.release()
+
+    @app.get("/api/live/{cid}")
+    def live_view(request: Request, cid: str):
+        camera = s.cameras().get(cid)
+        if not camera or camera.source != "live":
+            raise HTTPException(404, "No local RTSP source.")
+        preview = engine.previews.get(cid)
+        if not camera.enabled or not preview:
+            raise HTTPException(409, "Waiting for an active H.264 recording.")
+        viewer = preview.subscribe()
+        if not viewer:
+            raise HTTPException(503, "Live view is busy. Try again shortly.")
+        security.audit(request, "Live view", cid)
+
+        async def chunks():
+            checked = last = time.monotonic()
+            try:
+                while not viewer.done.is_set():
+                    now = time.monotonic()
+                    if now - last > 15:
+                        break
+                    if now - checked >= 1:
+                        if not await run_in_threadpool(security.authenticate, request):
+                            break
+                        checked = now
+                    try:
+                        data = viewer.chunks.get_nowait()
+                    except queue.Empty:
+                        await asyncio.sleep(0.04)
+                        continue
+                    last = now
+                    yield data
+            finally:
+                viewer.done.set()
+
+        return StreamingResponse(chunks(), media_type="video/mp4")
 
     @app.get("/api/media/{clip}/{kind}")
     def media(

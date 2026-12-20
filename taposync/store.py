@@ -17,6 +17,7 @@ SCHEDULE = [850] * 6 + [200] * 3 + [150] * 8 + [100] * 6 + [500]
 
 class Camera(BaseModel):
     name: str = Field(min_length=1, max_length=48)
+    color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
     model: str = Field(default="C225", max_length=24)
     source: Literal["live", "folder", "direct"] = "live"
     enabled: bool = False
@@ -38,6 +39,10 @@ class Camera(BaseModel):
         if v and any(x < 0 or x > 100000 for x in v):
             raise ValueError("Invalid bandwidth")
         return v
+
+    def worker_config(self):
+        # Schedules are read dynamically. Visual changes must not restart capture.
+        return self.model_dump_json(exclude={"schedule", "weekend", "color"})
 
     def speed(self, now):
         t = time.localtime(now)
@@ -190,7 +195,7 @@ class Store:
     def cameras(self):
         return {
             r["id"]: Camera.model_validate_json(r["cfg"])
-            for r in self.rows("SELECT * FROM cameras")
+            for r in self.rows("SELECT * FROM cameras ORDER BY rowid")
         }
 
     def credentials(self, cid):
@@ -230,15 +235,17 @@ class Store:
             raise ValueError("Invalid archive path")
         return dest
 
-    def storage(self):
+    def free_space(self):
         try:
-            free = shutil.disk_usage(self.root()).free
+            return shutil.disk_usage(self.root()).free
         except OSError:
-            free = -1
+            return -1
+
+    def storage(self):
         used = self.rows("SELECT coalesce(sum(size),0) AS n FROM clips WHERE local=1")[
             0
         ]["n"]
-        return used, free
+        return used, self.free_space()
 
     def cleanup(self, now=None, incoming=0):
         now = now or time.time()

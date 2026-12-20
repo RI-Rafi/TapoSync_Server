@@ -1,8 +1,10 @@
+import io
 import threading
 
 import pytest
 
 from taposync.media import *
+from taposync.preview import Preview
 from taposync.store import Camera, Store
 
 
@@ -39,6 +41,11 @@ def test_capture(store, codec):
         f,
     )
     t = iter([time.time() - 24, time.time() - 14, time.time() - 4])
+    preview = Preview()
+    viewer = preview.subscribe()
+    abandoned = preview.subscribe()
+    assert preview.subscribe() is None
+    abandoned.done.set()
     with av.open(str(f)) as m:
         segment(
             store,
@@ -48,7 +55,19 @@ def test_capture(store, codec):
             threading.Event(),
             lambda *a, **k: None,
             lambda: next(t),
+            preview=preview,
         )
+    # A stalled browser is dropped without delaying or changing the archive.
+    assert viewer.done.is_set() and viewer.chunks.full()
+    assert not preview.viewers and abandoned.chunks.empty()
+    preview.close()
+    assert preview.subscribe() is None
+    raw = b"".join(viewer.chunks.queue)
+    for kind in ("video", "audio"):
+        with av.open(io.BytesIO(raw)) as live:
+            assert live.streams.video[0].codec_context.name == "h264"
+            assert live.streams.audio[0].codec_context.name == "aac"
+            assert next(live.decode(**{kind: 0}))
     for p in store.root().rglob("*.ready"):
         finish(
             store,

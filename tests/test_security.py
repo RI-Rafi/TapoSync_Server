@@ -13,6 +13,7 @@ from taposync.api import build
 from taposync.cloud import Cloud, Remote
 from taposync.engine import Engine
 from taposync.media import ffmpeg
+from taposync.preview import Viewer
 from taposync.security import private
 from taposync.store import Store, reveal
 from tools.Recover import restore
@@ -45,7 +46,14 @@ def test_setup_session_and_origin(host):
     assert c.get("/api/access").json()["setup"]
     assert c.post("/api/setup", json=LOGIN).status_code == 403
     assert c.post("/api/login", json={"email": "a" * 32768}).status_code == 413
-    for url in ("state", "clips", "security", "media/1/thumb", "media/1/video"):
+    for url in (
+        "state",
+        "clips",
+        "security",
+        "media/1/thumb",
+        "media/1/video",
+        "live/camera-1",
+    ):
         assert c.get("/api/" + url).status_code == 401
     assert (
         c.post(
@@ -57,6 +65,8 @@ def test_setup_session_and_origin(host):
         client(c.app, "192.168.0.4").post("/api/setup", json=LOGIN).status_code == 403
     )
     enroll(c)
+    assert c.get("/api/live/camera-1").status_code == 409
+    assert c.get("/api/live/camera-2").status_code == 404
     assert c.post("/api/setup", json=LOGIN).status_code == 409
     assert LOGIN["password"] not in s.get("owner")
     assert "$argon2id$" in s.get("owner")
@@ -73,6 +83,69 @@ def test_setup_session_and_origin(host):
     assert c.get("/api/state").status_code == 401
     assert c.post("/api/login", json=LOGIN).status_code == 401
     assert c.post("/api/login", json={**LOGIN, "password": NEW}).is_success
+
+
+def test_live_session_revocation(tmp_path):
+    s = Store(tmp_path)
+    try:
+        engine = Engine(s)
+        c = client(build(engine))
+        enroll(c)
+        cam = s.cameras()["camera-1"]
+        cam.enabled = True
+        s.save("camera-1", cam)
+        viewer = Viewer()
+
+        def subscribe():
+            viewer.write(b"sample")
+            # Revoke after admission. The live response must terminate on its own.
+            c.app.state.security.sessions.clear()
+            return viewer
+
+        engine.previews["camera-1"] = SimpleNamespace(subscribe=subscribe)
+        start = time.monotonic()
+        response = c.get("/api/live/camera-1")
+        assert response.content == b"sample" and viewer.done.is_set()
+        assert time.monotonic() - start < 5
+        assert response.headers["cache-control"] == "no-store"
+        assert c.get("/api/live/camera-1").status_code == 401
+    finally:
+        s.db.close()
+
+
+def test_storage_by_camera(host):
+    c, s = host
+    enroll(c)
+    camera = c.get("/api/state").json()["cameras"][1]
+    original = s.cameras()["camera-2"].worker_config()
+    url = "/api/cameras/camera-2"
+    assert c.post(url, json={**camera, **CONFIRM, "color": "red"}).status_code == 422
+    assert c.post(url, json={**camera, **CONFIRM, "color": "#ae723F"}).is_success
+    assert s.cameras()["camera-2"].color == "#ae723F"
+    assert s.cameras()["camera-2"].worker_config() == original
+    for clip, cam, size, local in [(1, 1, 300, 1), (2, 2, 100, 1), (3, 2, 50, 0)]:
+        s.run(
+            "INSERT INTO clips(id,cam,size,local) VALUES(?,?,?,?)",
+            (clip, f"camera-{cam}", size, local),
+        )
+    for row in [
+        (1, "mega", 310, "ok"),
+        (1, "drive", 300, "expired"),
+        (2, "drive", 105, "ok"),
+        (2, "mega", 100, "retry"),
+        (3, "drive", 55, "ok"),
+        (3, "mega", 60, "ok"),
+    ]:
+        s.run("INSERT INTO copies(clip,provider,size,state) VALUES(?,?,?,?)", row)
+    data = c.get("/api/state").json()
+    assert data["used"] == 400
+    assert [cam["size"] for cam in data["cameras"]] == [300, 100]
+    assert data["cameras"][1]["color"] == "#ae723F"
+    drive, mega = data["clouds"]["drive"], data["clouds"]["mega"]
+    assert drive["limit"] == 15 and mega["limit"] == 20
+    assert drive["used"] == 160 and drive["byCamera"] == {"camera-2": 160}
+    assert mega["used"] == 370
+    assert mega["byCamera"] == {"camera-1": 310, "camera-2": 60}
 
 
 def test_personal_drive_signin_and_restart(host, monkeypatch):

@@ -17,6 +17,7 @@
 !/taposync/cloud.py
 !/taposync/engine.py
 !/taposync/media.py
+!/taposync/preview.py
 !/taposync/security.py
 !/taposync/store.py
 !/taposync/vault.py
@@ -36,6 +37,7 @@
 !/ui/public/icon.svg
 !/ui/src/CameraArt.tsx
 !/ui/src/main.tsx
+!/ui/src/LiveView.tsx
 !/ui/src/Security.tsx
 !/ui/src/security.css
 !/ui/src/style.css

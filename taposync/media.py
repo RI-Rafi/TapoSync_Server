@@ -195,7 +195,7 @@ def finish(store, cid, path, start, cfg, event=False):
     path.unlink(missing_ok=True)
 
 
-def segment(store, cid, cfg, media, stop, report, clock=time.time):
+def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None):
     video = media.streams.video[0]
     tracks = [video] + (list(media.streams.audio[:1]) if cfg.audio else [])
     output = None
@@ -226,6 +226,8 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time):
                 lastvideo = time.monotonic()
             elif time.monotonic() - lastvideo > 15:
                 raise OSError("Video stalled")
+            if preview and preview.viewers:
+                preview.push(p, tracks)
             if (
                 is_video
                 and p.is_keyframe
@@ -278,13 +280,22 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time):
         close()
 
 
-def live(store, cid, cfg, stop, report):
+def live(store, cid, cfg, stop, report, previews):
+    from .preview import Preview
+
     user, password = store.credentials(cid)
     url = "rtsp://{}:{}@{}/{}".format(
         quote(user, safe=""), quote(password, safe=""), cfg.host, cfg.stream
     )
     with av.open(url, options={"rtsp_transport": "tcp"}, timeout=(12, 12)) as media:
-        segment(store, cid, cfg, media, stop, report)
+        preview = Preview()
+        if media.streams.video[0].codec_context.name == "h264":
+            previews[cid] = preview
+        try:
+            segment(store, cid, cfg, media, stop, report, preview=preview)
+        finally:
+            previews.pop(cid, None)
+            preview.close()
 
 
 def timestamp(src):

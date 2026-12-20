@@ -74,7 +74,13 @@ If Google shows **403 rate_limit_exceeded** at sign-in, its limit applies to the
 
 The dashboard reads the desktop client ID and secret locally. TapoSync requests only `drive.file`, uses the credentials for both consent and background refresh, and saves them with the token under Windows user protection after Drive verification. Protect the original JSON separately.
 
+## Live view
+
+On **Overview**, choose **Live view** on an enabled local RTSP camera. The player waits for a keyframe from the active H.264 recording and starts muted. Use the speaker button for AAC or G.711 audio when recording audio is enabled. Up to two signed-in viewers can share the existing camera connection. Closing the player leaves the recorder running. Live view uses the dashboard's existing access controls and port. Remote Tapo and export folder cards still play their latest recordings. Open **Recordings** to play saved footage from any camera.
+
 ## Storage and backup
+
+Choose **Configure → Camera color** to pick a preset or a custom color. The storage bars in Overview, Storage and Cloud backup show each camera's share of the allocated space in camera order. Gray is unused allocation. The legend lists the size for each camera. Local totals count archived recordings still on disk. Google Drive and MEGA count successful copies tracked by TapoSync, even after the local copy expires or you change destinations. Files outside TapoSync and changes made directly in the provider are not reflected in those totals.
 
 The local recorder preserves the H.264 bitstream. AAC audio is copied when present and other audio is converted to AAC for playback. Segments begin at keyframes, so nominal 10, 30 or 60 second cuts vary. Start times use the Windows host clock. Each camera has its own year/month/day folders and timestamp-only MP4 and JPEG names. The three-day setting is a maximum age. Local and cloud storage rotate independently. Available recording time depends on the combined bitrate and usable space.
 

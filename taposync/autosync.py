@@ -194,9 +194,7 @@ class Sync:
                 if self.seen(clip.start):
                     return
                 latest = check_target(self.s, self.cid, clip, model, automatic=True)
-                if root != self.s.root() or cfg.model_dump(
-                    exclude={"schedule", "weekend"}
-                ) != latest.model_dump(exclude={"schedule", "weekend"}):
+                if root != self.s.root() or cfg.worker_config() != latest.worker_config():
                     raise Paused()
                 if not self.s.cleanup(incoming=result["size"] + 1024**2):
                     raise Notice("Archive full.")
