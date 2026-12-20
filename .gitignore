@@ -45,6 +45,7 @@
 !/taposync/relay.py
 !/taposync/autosync.py
 !/tests/test_automatic.py
+!/tests/test_installer.py
 !/taposync/remote.py
 !/tests/test_remote.py
 !/ui/src/Remote.tsx

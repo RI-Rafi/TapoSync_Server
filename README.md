@@ -154,6 +154,10 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tools\package.ps
 
 The installed recorder stays up during compilation and testing. After a successful build the installer stages the release, stops only the installed TapoSync process, replaces it, restarts the recorder task if it was running and opens the desktop TapoSync shortcut. Older releases lack the shutdown signal, so the first upgrade may interrupt the current segment. Later versions close gracefully. A running portable copy in the build output folder must be closed separately. The update never powers off a camera.
 
+The installer first verifies the new files and checks that the installed recorder owns the local dashboard and responds. It then removes obsolete application files and keeps the preceding release in %LOCALAPPDATA%\Programs\TapoSync-Rollback. Reinstalling an identical package keeps the same rollback. If the new recorder fails to start, the installer restores the previous program files. An interrupted recovery can leave a temporary staging directory for manual recovery.
+
+Cleanup checks the recorded SHA-256 hashes of packaged files. It leaves untracked files and locally modified obsolete files alone. The first update from an older installer recognizes known program paths and generated dashboard bundles, so some older files without a verifiable inventory may remain. The installer does not rotate or clean the recording archive, profile database, credentials, or settings. Normal recording retention and cloud cleanup still apply. The rollback folder contains program files only and does not replace your private profile backup.
+
 ## Developer checks
 
 Run the packaging script from the repository root. Its generated files under dist are replaced on a rebuild. After building, run `.\.venv\Scripts\python.exe run.py` for a source launch. Stop all recorder instances before running `.\.venv\Scripts\python.exe -m tools.smoke` for a packaged restart test using a disposable profile. The optional `tools.rtsp_test` requires a verified MediaMTX executable in `bin\localtest` for a loopback-only outage simulation. Test media uses generated patterns and tones.
