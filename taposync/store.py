@@ -131,6 +131,7 @@ class Store:
         self.home = Path(home)
         self.home.mkdir(parents=True, exist_ok=True)
         self.guard = threading.RLock()
+        self.uploading = set()
         self.cloud_guard = threading.RLock()
         self.recovery_guard = threading.RLock()
         self.mutex = threading.RLock()
@@ -268,6 +269,42 @@ class Store:
         ]["n"]
         return used, self.free_space()
 
+    def delete_local(self, clip, cam, start, backed):
+        """Remove just the managed SSD video. A stale selection must fail closed."""
+        with self.cloud_guard, self.guard, self.mutex:
+            rows = self.rows(
+                """SELECT path,size,EXISTS(SELECT 1 FROM copies x
+                   WHERE x.clip=c.id AND x.state='ok' AND x.size=c.size) AS backed
+                   FROM clips c WHERE id=? AND cam=? AND start=?
+                   AND local=1 AND buffered=0 AND pin=0""",
+                (clip, cam, start),
+            )
+            if not rows or clip in self.uploading or (backed and not rows[0]["backed"]):
+                return False
+            row = rows[0]
+            rel = row["path"]
+            camera = self.cameras().get(cam)
+            if not camera:
+                return False
+            base = key_for(cam, start)
+            if rel not in (base + ".mp4", base + ".mp4.enc"):
+                return False
+            path = self.file(rel)
+            if path != self.root().resolve() / rel:
+                return False
+            if path.exists() and path.stat().st_size != row["size"]:
+                return False
+            path.unlink(missing_ok=True)
+            with self.db as db:
+                db.execute("UPDATE clips SET local=0,fallback=0 WHERE id=?", (clip,))
+                # Keep the SD worker from immediately downloading a deleted clip.
+                if camera.source == "direct":
+                    db.execute(
+                        "INSERT OR IGNORE INTO sd_saved VALUES(?,?)", (cam, start)
+                    )
+            # The supervisor retires thumbnails only after the last copy is gone.
+            return True
+
     def cleanup(self, now=None, incoming=0, *, recovery_start=None):
         now = now or time.time()
         cams = self.cameras()
@@ -303,6 +340,8 @@ class Store:
                 removed += 1
 
             for row in rows:
+                if row["id"] in self.uploading:
+                    continue
                 if recovery_start is not None and row["start"] >= recovery_start:
                     break
                 cam = cams[row["cam"]]

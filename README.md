@@ -88,6 +88,12 @@ The dashboard reads the desktop client ID and secret locally. TapoSync requests 
 
 On **Overview**, choose **Live view** on an enabled local RTSP camera. The player waits for a keyframe from the active H.264 recording and starts muted. Use the speaker button for AAC or G.711 audio when recording audio is enabled. Up to two signed-in viewers can share the existing camera connection. Closing the player leaves the recorder running. Live view uses the dashboard's existing access controls and port. Remote Tapo and export folder cards still play their latest recordings. Open **Recordings** to play saved footage from any camera.
 
+## Recording calendar and local deletion
+
+Open **Recordings → All dates** to see the recording calendar. Blue squares mark days with matching clips on the server or in a verified cloud backup. Dates use the recorder's local clock and follow the camera and recording filters. Each clip counts once across all locations. A day loses its highlight when its last matching copy disappears from the catalog.
+
+On the recorder laptop, choose **Delete local** for one clip or **Select** several clips on the same page and confirm with the master password. **Select local on page** includes up to 96 eligible clips. Protected clips, active uploads and videos held only in RAM are skipped. Deletion permanently frees the local video space. A clip without a verified backup disappears from TapoSync and any queued upload is canceled. A backed-up clip keeps its thumbnail and cloud playback. Google Drive, MEGA and camera SD files remain untouched by this action. Automatic cloud cleanup follows its own retention and quota rules.
+
 ## Storage and backup
 
 In **Cameras → Configure**, choose **Recording storage** independently for each camera. Hover over a choice or focus it with the keyboard to see how it works. Changing modes applies to new recordings. Existing local archives keep their retention rules.

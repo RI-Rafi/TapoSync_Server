@@ -327,7 +327,12 @@ class Access:
                         return JSONResponse({"detail": "Request too large."}, 413)
                 if path.startswith(
                     ("/api/cameras/", "/api/unlink/", "/api/pin/")
-                ) or path in ("/api/link", "/api/settings", "/api/remote/enable"):
+                ) or path in (
+                    "/api/link",
+                    "/api/settings",
+                    "/api/remote/enable",
+                    "/api/delete-local",
+                ):
                     try:
                         if not path.startswith("/api/pin/"):
                             machine_only(r)
@@ -357,6 +362,7 @@ class Access:
                         "/api/link",
                         "/api/unlink/",
                         "/api/pin/",
+                        "/api/delete-local",
                         "/api/import/",
                     )
                 )

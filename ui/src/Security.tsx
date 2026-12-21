@@ -301,6 +301,7 @@ const actions = {
   settings: "Apply storage settings",
   cameras: "Save camera settings",
   pin: "Change clip protection",
+  "delete-local": "Delete local video",
   automatic: "Confirm automatic downloads",
   remote: "Enable Remote Tapo",
   link: "Connect cloud account",
@@ -341,6 +342,21 @@ export function Confirm({ request, close, api, tell, lock }) {
       }
       if (changing) {
         lock();
+        return;
+      }
+      if (action === "delete-local") {
+        close(true);
+        tell(
+          "Deleted " +
+            result.removed +
+            " local " +
+            (result.removed === 1 ? "video." : "videos.") +
+            (result.skipped
+              ? " Skipped " +
+                result.skipped +
+                " busy, protected, unavailable or changed. Refresh and retry."
+              : " Cloud copies unchanged."),
+        );
         return;
       }
       close(true);
@@ -391,7 +407,10 @@ export function Confirm({ request, close, api, tell, lock }) {
               {error}
             </div>
           )}
-          <button className="primary" disabled={busy}>
+          <button
+            className={action === "delete-local" ? "delete-local" : "primary"}
+            disabled={busy}
+          >
             <ShieldCheck />
             {busy ? "Checking…" : actions[action]}
           </button>

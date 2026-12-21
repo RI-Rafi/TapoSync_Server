@@ -30,6 +30,17 @@ from .security import Access, local, machine_only
 from .store import Camera, Settings, protect
 
 
+class LocalClip(BaseModel):
+    id: int = Field(strict=True, gt=0, lt=2**63)
+    cam: str
+    start: int = Field(strict=True, gt=0, lt=2**63)
+    backed: bool = Field(strict=True)
+
+
+class DeleteLocal(BaseModel):
+    clips: list[LocalClip] = Field(min_length=1, max_length=96)
+
+
 class CameraInput(Camera):
     user: str = Field(default="", max_length=128)
     password: str = Field(default="", max_length=256)
@@ -434,38 +445,64 @@ def build(engine: Engine, lan_host=""):
                 part.unlink(missing_ok=True)
             transfer.release()
 
-    @app.get("/api/clips")
-    def clips(
-        cam: str = "", day: str = "", kind: str = "", before: int = 0, tie: int = 0
-    ):
-        cond = [
-            "(local=1 OR buffered=1 OR EXISTS(SELECT 1 FROM copies x WHERE x.clip=c.id AND x.state='ok'))"
-        ]
-        route, params = s.settings.route_sql()
-        args = list(params)
+    available = """(c.local=1 OR c.buffered=1 OR EXISTS(
+        SELECT 1 FROM copies x WHERE x.clip=c.id AND x.state='ok'))"""
+
+    def archive_filter(cam, kind, day="", month=""):
+        cond = [available]
+        args = []
         if cam:
             cond.append("cam=?")
             args.append(cam)
-        if day:
+        if day or month:
             try:
-                begin = dt.date.fromisoformat(day)
-            except ValueError:
+                begin = dt.date.fromisoformat(day or month + "-01")
+                end = (
+                    (begin + dt.timedelta(days=31)).replace(day=1)
+                    if month
+                    else begin + dt.timedelta(days=1)
+                )
+                args.extend(
+                    int(dt.datetime.combine(d, dt.time()).timestamp())
+                    for d in (begin, end)
+                )
+            except (ValueError, OverflowError, OSError):
                 raise HTTPException(400, "Invalid date")
             cond.append("start>=? AND start<?")
-            args.extend(
-                int(
-                    dt.datetime.combine(
-                        begin + dt.timedelta(days=n), dt.time()
-                    ).timestamp()
-                )
-                for n in (0, 1)
-            )
         if kind == "motion":
             cond.append("motion>0")
         if kind == "recovered":
             cond.append("recovered>0")
         if kind == "pin":
             cond.append("pin=1")
+        return cond, args
+
+    @app.get("/api/recording-days")
+    def recording_days(cam: str = "", kind: str = "", month: str = ""):
+        today = dt.date.today().isoformat()
+        month = month or today[:7]
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}", month):
+            raise HTTPException(400, "Invalid month")
+        cond, args = archive_filter(cam, kind, month=month)
+        rows = s.rows(
+            """SELECT date(start,'unixepoch','localtime') AS day,count(*) AS total
+               FROM clips c WHERE """
+            + " AND ".join(cond)
+            + " GROUP BY day",
+            args,
+        )
+        return {
+            "month": month,
+            "today": today,
+            "days": {r["day"]: r["total"] for r in rows},
+        }
+
+    @app.get("/api/clips")
+    def clips(
+        cam: str = "", day: str = "", kind: str = "", before: int = 0, tie: int = 0
+    ):
+        route, params = s.settings.route_sql()
+        cond, args = archive_filter(cam, kind, day=day)
         if before:
             cond.append("(start<? OR (start=? AND c.id<?))")
             args.extend([before, before, tie])
@@ -476,8 +513,25 @@ def build(engine: Engine, lan_host=""):
             ON p.clip=c.id AND {route} WHERE """
             + " AND ".join(cond)
             + " ORDER BY start DESC,c.id DESC LIMIT 96",
-            args,
+            [*params, *args],
         )
+
+    @app.post("/api/delete-local")
+    def delete_local(request: Request, data: DeleteLocal):
+        machine_only(request)
+        removed = 0
+        for item in data.clips:
+            try:
+                removed += s.delete_local(item.id, item.cam, item.start, item.backed)
+            except (OSError, ValueError):
+                # Open files and offline volumes must retain their catalog entry.
+                continue
+        skipped = len(data.clips) - removed
+        s.log(
+            "storage",
+            f"Deleted {removed} local videos. Skipped {skipped}. Cloud copies unchanged.",
+        )
+        return {"removed": removed, "skipped": skipped}
 
     @app.post("/api/pin/{clip}")
     def pin(clip: int):
@@ -616,7 +670,7 @@ def build(engine: Engine, lan_host=""):
         download: bool = False,
         compatible: bool = False,
     ):
-        rows = s.rows("SELECT * FROM clips WHERE id=?", (clip,))
+        rows = s.rows("SELECT * FROM clips c WHERE id=? AND " + available, (clip,))
         if not rows:
             raise HTTPException(404, "Recording unavailable.")
         row = rows[0]

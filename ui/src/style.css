@@ -883,6 +883,106 @@ h2 + .policy {
 .clips {
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
 }
+.archive-date {
+  min-height: 40px;
+  background: #101318;
+  border-color: #323945;
+  justify-content: space-between;
+}
+.archive-date svg:first-child {
+  color: #81baff;
+}
+.recording-calendar {
+  display: grid;
+  gap: 16px;
+  margin-top: 20px;
+}
+.month-days {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  text-align: center;
+  gap: 5px;
+}
+.month-days span {
+  font-size: 12px;
+  color: var(--dim);
+  padding-bottom: 5px;
+}
+.month-days button {
+  padding: 0;
+  min-height: 38px;
+  border-radius: 7px;
+}
+.month-days button:disabled {
+  border-color: transparent;
+  background: transparent;
+}
+.month-days button:enabled,
+.recording-calendar small i {
+  background: #193f69;
+  border: 1px solid #346399;
+  color: #d7eaff;
+}
+.month-days button:enabled:hover,
+.month-days button[aria-pressed="true"]:enabled {
+  color: #091933;
+  background: #87bfff;
+}
+.month-days button[aria-current="date"] {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.recording-calendar small {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.recording-calendar small i {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  flex: none;
+}
+.clips > section {
+  display: flex;
+  flex-direction: column;
+}
+.clips .selected-clip {
+  border-color: #76b6ff;
+}
+.clip-actions {
+  margin: auto 12px 6px;
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+.clip-actions [aria-pressed="true"] {
+  color: #91c5ff;
+}
+.archive-tools {
+  flex-wrap: wrap;
+  margin: -8px 0;
+}
+.archive-tools.choosing {
+  position: sticky;
+  z-index: 3;
+  top: 6px;
+  background: #15191ff7;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+button.delete-local {
+  color: #ffa39f;
+}
+button.delete-local:enabled:hover,
+.confirm .delete-local {
+  background: #482329;
+  border-color: #893e47;
+  color: #ffb7b5;
+}
+.confirm button.delete-local:hover {
+  background: #642831;
+}
 .mode-picker {
   color: #cad3de;
   font-size: 13px;

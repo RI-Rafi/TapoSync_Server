@@ -97,13 +97,157 @@ def client(e):
     return c
 
 
-def insert(s, age=90, cam="camera-1", data=b"payload"):
-    start = int(time.time()) - age
+def insert(s, age=90, cam="camera-1", data=b"payload", *, start=None):
+    if start is None:
+        start = int(time.time()) - age
     rel = key_for(cam, start) + ".mp4"
     out = s.file(rel)
     out.parent.mkdir(exist_ok=True, parents=True)
     publish(s, cam, s.cameras()[cam], rel, out, start, 20, False, True, data)
     return s.rows("select * from clips where path=?", (rel,))[0]
+
+
+def delete_request(*clips):
+    return {
+        "confirmPassword": "test only long passphrase",
+        "clips": [
+            dict(
+                id=r["id"],
+                cam=r["cam"],
+                start=r["start"],
+                backed=bool(r.get("providers")),
+            )
+            for r in clips
+        ],
+    }
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_delete_local_preserves_both_cloud_copies_and_playback(system, encrypted):
+    s = system.s
+    c = client(system)
+    cid = "camera-1"
+    cfg = s.cameras()[cid]
+    cfg.storage_mode = "ram"
+    s.save(cid, cfg)
+    original = b"test recording bytes"
+    if encrypted:
+        vault.media_key(s, create=True)
+    start = int(time.time()) - 240
+    rel = key_for(cid, start) + (".mp4.enc" if encrypted else ".mp4")
+    file = s.file(rel)
+    file.parent.mkdir(parents=True, exist_ok=True)
+
+    def encode(data):
+        return vault.encrypt(s, data) if encrypted else data
+
+    publish(s, cid, cfg, rel, file, start, 30, False, False, encode(original))
+    vault.thumbnail(file).write_bytes(encode(b"thumbnail"))
+    for provider in ("drive", "mega"):
+        s.settings.routes[cid] = provider
+        system.clouds[provider].tick()
+    records = s.rows("SELECT * FROM copies")
+    assert len(records) == 2
+    day = dt.date.fromtimestamp(start).isoformat()
+    days = "/api/recording-days?month=" + day[:7]
+    assert c.get(days).json()["days"] == {day: 1}
+    r = c.get("/api/clips").json()[0]
+    assert r["local"] and set(r["providers"].split(",")) == {"drive", "mega"}
+    body = delete_request(r)
+    assert c.post("/api/delete-local", json=body).json() == {"removed": 1, "skipped": 0}
+    assert not file.exists() and s.storage()[0] == 0
+    assert s.rows("SELECT * FROM copies") == records
+    assert c.get(days).json()["days"] == {day: 1}
+    assert not c.get("/api/clips?day=" + day).json()[0]["local"]
+    assert c.get("/api/media/1/thumb").content == b"thumbnail"
+    for provider in ("drive", "mega"):
+        s.settings.routes[cid] = provider
+        assert c.get("/api/media/1/video").content == original
+        assert system.clouds[provider].backend.reads
+        assert not system.clouds[provider].backend.removed
+    assert c.post("/api/delete-local", json=body).json()["skipped"] == 1
+    assert s.rows("SELECT * FROM copies") == records
+
+
+def test_archive_dates_filters_and_local_only_batch(system):
+    s = system.s
+    c = client(system)
+    for cid, cfg in s.cameras().items():
+        cfg.storage_mode = "local"
+        s.save(cid, cfg)
+    base = int(dt.datetime(2024, 2, 29).timestamp())
+
+    def make(offset, cam="camera-1"):
+        return insert(s, start=base + offset, cam=cam)
+
+    a, b, d, e = make(-1), make(0), make(600, "camera-2"), make(86400)
+    vault.thumbnail(s.file(b["path"])).write_bytes(b"preview")
+    thumb = f"/api/media/{b['id']}/thumb"
+    assert c.get(thumb).content == b"preview"
+    s.run("UPDATE clips SET pin=1 WHERE id=?", (a["id"],))
+    s.run("UPDATE clips SET recovered=30 WHERE id=?", (b["id"],))
+    s.run(
+        "INSERT INTO copies(clip,provider,state) VALUES(?, 'mega','retry')", (d["id"],)
+    )
+    url = "/api/recording-days?month=2024-02"
+
+    def days(extra=""):
+        return c.get(url + extra).json()["days"]
+
+    assert days() == {"2024-02-28": 1, "2024-02-29": 2}
+    assert days("&kind=pin") == {"2024-02-28": 1}
+    assert days("&kind=recovered") == {"2024-02-29": 1}
+    assert days("&cam=camera-2") == {"2024-02-29": 1}
+    assert c.get("/api/recording-days?month=2024-13").status_code == 400
+    assert c.post("/api/delete-local", json=delete_request(a, b, d)).json() == {
+        "removed": 2,
+        "skipped": 1,
+    }
+    assert days() == {"2024-02-28": 1}
+    assert c.get(thumb).status_code == 404
+    assert days("&cam=camera-2") == {}
+    assert c.get("/api/clips?day=2024-02-29").json() == []
+    assert c.get("/api/recording-days?month=2024-03").json()["days"] == {
+        "2024-03-01": 1
+    }
+    assert all(s.file(r["path"]).exists() for r in (a, e))
+    assert all(not s.file(r["path"]).exists() for r in (b, d))
+    assert s.rows("SELECT start FROM sd_saved WHERE cam='camera-2'") == [
+        {"start": d["start"]}
+    ]
+
+
+def test_delete_local_protection_and_upload_races(system, monkeypatch):
+    s = system.s
+    c = client(system)
+    row = insert(s)
+    url = "/api/delete-local"
+    req = delete_request(row)
+    assert c.post(url, json={"clips": req["clips"]}).status_code == 401
+    assert c.post(url, json=req).json()["skipped"] == 1  # RAM only
+    s.pool.spill(row["path"])
+    file = s.file(row["path"])
+    # Stale selection or a missing cloud backup must not delete the remaining copy.
+    for changed in (
+        dict(start=row["start"] - 1),
+        dict(cam="camera-2"),
+        dict(providers="drive"),
+    ):
+        assert (
+            c.post(url, json=delete_request({**row, **changed})).json()["skipped"] == 1
+        )
+    cloud = system.clouds["drive"]
+    upload = cloud.backend.upload
+
+    def attempt(*args):
+        assert c.post(url, json=req).json()["skipped"] == 1
+        assert file.read_bytes() == b"payload"
+        return upload(*args)
+
+    monkeypatch.setattr(cloud.backend, "upload", attempt)
+    cloud.tick()
+    assert not s.uploading
+    assert c.get("/api/media/1/video").content == b"payload"
 
 
 def test_memory_bounds_and_recovery(system, monkeypatch):

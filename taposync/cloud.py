@@ -331,6 +331,15 @@ class Cloud:
         if s.settings != cfg or s.cameras()[r["cam"]] != cams[r["cam"]]:
             return 1
         remote = self.path(r)
+        # A local copy can be removed after the queue query. Reserve only the
+        # chosen clip, without holding the archive lock over a network call.
+        with s.guard:
+            if r["id"] in s.uploading or not s.rows(
+                "SELECT 1 FROM clips WHERE id=? AND path=? AND (local=1 OR buffered=1)",
+                (r["id"], r["path"]),
+            ):
+                return 0.2
+            s.uploading.add(r["id"])
         try:
             with s.guard:
                 item = s.pool.held.get(r["path"])
@@ -387,6 +396,9 @@ class Cloud:
                 ),
             )
             raise
+        finally:
+            with s.guard:
+                s.uploading.discard(r["id"])
         return 0.2
 
     def release_fallback(self, row, p):

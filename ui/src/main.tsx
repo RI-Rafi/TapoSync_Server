@@ -25,6 +25,9 @@ import {
   Play,
   ShieldCheck,
   Pin,
+  Trash2,
+  Square,
+  SquareCheck,
   Clock3,
   Lock,
   CloudOff,
@@ -1100,12 +1103,144 @@ function RecordingPlayer({ clip }) {
   );
 }
 
+function RecordingCalendar({ cam, kind, day, choose, close }) {
+  const [month, move] = useState(day.slice(0, 7)),
+    [calendar, update] = useState(null),
+    [error, fail] = useState("");
+  useEffect(() => {
+    let current = true;
+    const load = async () => {
+      try {
+        const data = await api(
+          "recording-days?" + new URLSearchParams({ cam, kind, month }),
+        );
+        if (current) {
+          update(data);
+          fail("");
+        }
+      } catch (e) {
+        if (current) fail(e.message);
+      }
+    };
+    load();
+    const timer = setInterval(load, 10000);
+    return () => {
+      current = false;
+      clearInterval(timer);
+    };
+  }, [cam, kind, month]);
+  const first = calendar && new Date(calendar.month + "-01T12:00:00");
+  const adjacent = (step) => {
+    const d = new Date(first);
+    d.setMonth(d.getMonth() + step);
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+  };
+  return (
+    <Modal name="Recording calendar" onClose={close}>
+      {error && <p role="alert">{error}</p>}
+      {!calendar && !error && <p>Loading dates…</p>}
+      {calendar && (
+        <div className="recording-calendar">
+          <div className="row">
+            <button
+              className="icon"
+              aria-label="Previous month"
+              onClick={() => move(adjacent(-1))}
+            >
+              <ChevronLeft />
+            </button>
+            <strong aria-live="polite">
+              {first.toLocaleDateString("en-GB", {
+                month: "long",
+                year: "numeric",
+              })}
+            </strong>
+            <button
+              className="icon"
+              aria-label="Next month"
+              onClick={() => move(adjacent(1))}
+            >
+              <ChevronRight />
+            </button>
+          </div>
+          <div className="month-days">
+            {["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map((d) => (
+              <span key={d}>{d}</span>
+            ))}
+            {Array.from({ length: (first.getDay() + 6) % 7 }, (_, i) => (
+              <i key={i} />
+            ))}
+            {Array.from(
+              {
+                length: new Date(
+                  first.getFullYear(),
+                  first.getMonth() + 1,
+                  0,
+                ).getDate(),
+              },
+              (_, i) => {
+                const iso =
+                  calendar.month + "-" + String(i + 1).padStart(2, "0");
+                const count = calendar.days[iso] || 0;
+                const hint =
+                  iso +
+                  " · " +
+                  count +
+                  (count === 1 ? " recording" : " recordings");
+                return (
+                  <button
+                    key={iso}
+                    title={hint}
+                    aria-label={hint}
+                    disabled={!count}
+                    aria-pressed={day === iso}
+                    aria-current={calendar.today === iso ? "date" : undefined}
+                    onClick={() => choose(iso)}
+                  >
+                    {i + 1}
+                  </button>
+                );
+              },
+            )}
+          </div>
+          <small>
+            <i />
+            Matching recordings on the server or in the cloud
+          </small>
+          <div className="row">
+            <button className="ghost" onClick={() => move("")}>
+              This month
+            </button>
+            <button onClick={() => choose("")}>All dates</button>
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
 function Archive({ st, save, play }) {
   const [cam, set] = useState(""),
     [day, date] = useState(""),
     [kind, filter] = useState(""),
     [rows, list] = useState([]),
-    [pages, change] = useState([]);
+    [pages, paginate] = useState([]),
+    [calendar, showCalendar] = useState(false),
+    [selected, select] = useState([]),
+    [revision, reload] = useState(0),
+    [error, fail] = useState("");
+  const deletable = (r) => st.local && r.local && !r.pin && !r.buffered;
+  const available = rows.filter(deletable);
+  function change(next) {
+    list([]);
+    refresh();
+    paginate(next);
+  }
+  function choose(value) {
+    date(value);
+    change([]);
+    showCalendar(false);
+  }
   const query = new URLSearchParams({
     cam,
     day,
@@ -1114,13 +1249,62 @@ function Archive({ st, save, play }) {
     tie: pages.at(-2) || "0",
   }).toString();
   function refresh() {
-    api("clips?" + query).then(list);
+    select([]);
+    reload((n) => n + 1);
+  }
+  function remove(items) {
+    const clips = items.map(({ id, cam, start, providers }) => ({
+      id,
+      cam,
+      start,
+      backed: !!providers,
+    }));
+    const count = clips.filter((r) => !r.backed).length;
+    const target =
+      items.length === 1
+        ? (st.cameras.find((c) => c.id === items[0].cam)?.name ||
+            items[0].cam) +
+          " · " +
+          when(items[0].start)
+        : items.length + " selected recordings";
+    save(
+      "delete-local",
+      { clips },
+      refresh,
+      "Delete the local video for " +
+        target +
+        " (" +
+        bytes(items.reduce((sum, r) => sum + r.size, 0)) +
+        ")? Google Drive, MEGA and camera SD cards are unchanged. " +
+        (count
+          ? count +
+            (count === 1 ? " clip has" : " clips have") +
+            " no verified cloud copy. Deleting will remove the only copy in TapoSync and cancel any queued upload for those clips."
+          : "You can still play the cloud copies in Recordings."),
+    );
   }
   useEffect(() => {
-    refresh();
-    const t = setInterval(refresh, 6000);
-    return () => clearInterval(t);
-  }, [query]);
+    // Keep the page stable while the user chooses files for deletion.
+    if (selected.length) return;
+    let active = true;
+    const load = async () => {
+      try {
+        const data = await api("clips?" + query);
+        if (!active) return;
+        fail("");
+        list(data);
+        if (!data.length && pages.length) change(pages.slice(0, -2));
+      } catch (e) {
+        if (active) fail(e.message);
+      }
+    };
+    load();
+    const t = setInterval(load, 6000);
+    return () => {
+      active = false;
+      clearInterval(t);
+    };
+  }, [query, revision, !!selected.length]);
   return (
     <>
       <div className="filters">
@@ -1139,15 +1323,21 @@ function Archive({ st, save, play }) {
             </option>
           ))}
         </select>
-        <input
-          type="date"
-          aria-label="Date"
-          value={day}
-          onChange={(e) => {
-            date(e.target.value);
-            change([]);
-          }}
-        />
+        <button
+          className="archive-date"
+          aria-haspopup="dialog"
+          onClick={() => showCalendar(true)}
+        >
+          <CalendarDays />
+          {day
+            ? new Date(day + "T12:00:00").toLocaleDateString("en-GB", {
+                day: "numeric",
+                month: "short",
+                year: "numeric",
+              })
+            : "All dates"}
+          <ChevronDown />
+        </button>
         <select
           value={kind}
           aria-label="Filter"
@@ -1162,16 +1352,71 @@ function Archive({ st, save, play }) {
           <option value="pin">Protected</option>
         </select>
       </div>
-      {!rows.length && (
+      {calendar && (
+        <RecordingCalendar
+          cam={cam}
+          kind={kind}
+          day={day}
+          choose={choose}
+          close={() => showCalendar(false)}
+        />
+      )}
+      {error && (
+        <div className="hint amber" role="alert">
+          {error}
+        </div>
+      )}
+      {!!available.length && (
+        <div
+          className={"row archive-tools" + (selected.length ? " choosing" : "")}
+        >
+          <button
+            className="ghost"
+            onClick={() =>
+              select(selected.length === available.length ? [] : available)
+            }
+          >
+            {selected.length === available.length ? (
+              <SquareCheck />
+            ) : (
+              <Square />
+            )}
+            {selected.length === available.length
+              ? "Clear selection"
+              : "Select local on page"}
+          </button>
+          {selected.length > 0 && (
+            <div className="inline">
+              {selected.length !== available.length && (
+                <button className="ghost" onClick={() => select([])}>
+                  Clear
+                </button>
+              )}
+              <button className="delete-local" onClick={() => remove(selected)}>
+                <Trash2 />
+                Delete local ({selected.length})
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {!rows.length && !error && (
         <section className="empty">
           <Film />
-          <h2>No recordings here</h2>Finished clips appear here once recording
-          or import starts.
+          <h2>No recordings here</h2>
+          {day ? (
+            <button onClick={() => choose("")}>Show all dates</button>
+          ) : (
+            "Finished clips appear here once recording or import starts."
+          )}
         </section>
       )}
       <div className="clips">
         {rows.map((r) => (
-          <section key={r.id}>
+          <section
+            key={r.id}
+            className={selected.includes(r) ? "selected-clip" : ""}
+          >
             <button
               className="preview"
               aria-label={"Play " + when(r.start)}
@@ -1213,7 +1458,7 @@ function Archive({ st, save, play }) {
                       {providers[p]}
                     </span>
                   ))}
-                  {r.backup === "retry" && (
+                  {!!r.local && r.backup === "retry" && (
                     <span className="amber">Upload retry</span>
                   )}
                 </div>
@@ -1226,6 +1471,31 @@ function Archive({ st, save, play }) {
                 <Pin />
               </button>
             </div>
+            {!!deletable(r) && (
+              <div className="row clip-actions">
+                <button
+                  className="ghost"
+                  aria-pressed={selected.includes(r)}
+                  onClick={() =>
+                    select(
+                      selected.includes(r)
+                        ? selected.filter((item) => item !== r)
+                        : [...selected, r],
+                    )
+                  }
+                >
+                  {selected.includes(r) ? <SquareCheck /> : <Square />}Select
+                </button>
+                <button
+                  className="ghost delete-local"
+                  disabled={!!selected.length}
+                  onClick={() => remove([r])}
+                >
+                  <Trash2 />
+                  Delete local
+                </button>
+              </div>
+            )}
           </section>
         ))}
       </div>
@@ -1847,7 +2117,7 @@ function App({ lock }) {
                       cs.reduce((s, c) => s + c.total, 0).toLocaleString() +
                       " local clips",
                     "Configure sources, audio and retention.",
-                    "Browse, play and protect footage.",
+                    "Browse recordings by date and manage local copies.",
                     "Set the hourly transfer limit for each camera.",
                     "Assign each camera to a linked account and manage storage limits.",
                     "Manage recording space on this Windows host.",

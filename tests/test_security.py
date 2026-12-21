@@ -49,6 +49,7 @@ def test_setup_session_and_origin(host):
     for url in (
         "state",
         "clips",
+        "recording-days",
         "security",
         "media/1/thumb",
         "media/1/video",

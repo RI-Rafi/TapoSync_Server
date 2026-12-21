@@ -128,6 +128,14 @@ def test_api(s):
         == 403
     )
     assert remote.post("/api/settings", json=state["settings"]).status_code == 403
+    assert remote.get("/api/recording-days").status_code == 200
+    assert (
+        remote.post(
+            "/api/delete-local",
+            json={"clips": [], "confirmPassword": LOGIN["password"]},
+        ).status_code
+        == 403
+    )
 
 
 def test_4_modes(s):
