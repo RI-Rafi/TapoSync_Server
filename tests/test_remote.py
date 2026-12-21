@@ -1,5 +1,6 @@
 """Isolated account replies, real SD media processing and dashboard security."""
 
+import io
 import json
 import secrets
 import threading
@@ -7,13 +8,14 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import av
 import pytest
 from fastapi.testclient import TestClient
 
 from taposync.api import build
 from taposync.engine import Engine
 from taposync.media import ffmpeg
-from taposync.store import Store
+from taposync.store import MediaBusy, Store
 from taposync.topo_client import TapoCloud, validate_region
 
 
@@ -175,6 +177,247 @@ def test_remote_import(dashboard, monkeypatch, encrypted):
     assert c.get(f"/api/media/{saved['id']}/thumb").content.startswith(b"\xff\xd8")
     assert c.get(f"/api/media/{saved['id']}/video").content[4:8] == b"ftyp"
     assert post("download", **info).status_code == 400
+
+
+def pair_live(dashboard):
+    s, c, login, post, _ = dashboard
+    assert c.get("/api/live/camera-2").status_code == 404
+    selection = c.get("/api/remote").json()["selection"]
+    assert post(
+        "automatic/camera-2",
+        enabled=True,
+        camera=0,
+        selection=selection,
+        confirmPassword=login["password"],
+    ).is_success
+    return s, c
+
+
+def live_ts():
+    return ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x96:rate=15",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=sample_rate=16000",
+        "-t",
+        4,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-g",
+        15,
+        "-c:a",
+        "aac",
+        "-f",
+        "mpegts",
+        "pipe:1",
+    )
+
+
+def test_live_relay(dashboard, monkeypatch):
+    from taposync import remote_live
+
+    s, c = pair_live(dashboard)
+    camera = s.cameras()["camera-2"]
+    camera.schedule = [0] * 24
+    s.save("camera-2", camera)
+    sent = []
+    ts = live_ts()
+    parts = [b'{"params":{"session_id":"preview"}}'] + [
+        ts[i : i + 3937] for i in range(0, len(ts), 3937)
+    ]
+    body = io.BytesIO(
+        b"HTTP/1.1 200 OK\r\n\r\n"
+        + b"".join(
+            b"----device-stream-boundary--\r\nContent-Type: "
+            + (b"video/mp2t" if i else b"application/json")
+            + f"\r\nX-Data-Sequence: {i + 1}\r\nContent-Length: {len(data)}\r\n\r\n".encode()
+            + data
+            + b"\r\n"
+            for i, data in enumerate(parts)
+        )
+    )
+
+    class Relay:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def wrap_socket(self, plain, server_hostname):
+            assert server_hostname == "relay.example.invalid"
+            return self
+
+        def settimeout(self, seconds):
+            assert seconds > 0
+
+        def sendall(self, data):
+            sent.append(data)
+
+        def recv(self, size):
+            data = body.read(min(size, 1103))
+            if not data:
+                # Hold the stream open until the dashboard session is revoked.
+                time.sleep(0.3)
+                c.app.state.security.sessions.clear()
+                closed.wait(4)
+            return data
+
+        def shutdown(self, how):
+            closed.set()
+
+    def request(self, path, data, player):
+        assert self.token == data["deviceId"]
+        assert data["streamType"] == 0 and player == data["playerId"]
+        assert path == "/v2/relay/request" and data["resolution"] == "HD"
+        self.verify_context = Relay()
+        return {
+            "result": {
+                "relayUrl": "https://relay.example.invalid/path?q=x",
+                "relayToken": "test-ticket",
+            }
+        }
+
+    closed = threading.Event()
+    monkeypatch.setattr(TapoCloud, "discover_cipc_url", lambda *a: None)
+    monkeypatch.setattr(TapoCloud, "post_cipc", request)
+    monkeypatch.setattr(
+        remote_live.socket, "create_connection", lambda *a, **kw: Relay()
+    )
+    response = c.get("/api/live/camera-2")
+    assert (
+        response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    )
+    assert closed.wait(1)
+    assert b"test-ticket" not in response.content and b"X-token: test-ticket" in sent[0]
+    assert b'"preview"' in sent[1]
+    assert b"X-Data-Received: 25" in sent[2] and b"X-Session-Id: preview" in sent[2]
+    for kind in ("audio", "video"):
+        with av.open(io.BytesIO(response.content)) as movie:
+            assert len(list(movie.decode(**{kind: 0}))) > 25
+    assert not s.rows("SELECT * FROM clips")
+    assert c.get("/api/live/camera-2").status_code == 401
+
+
+def test_shared_live_slot(dashboard, monkeypatch):
+    from taposync.autosync import Sync, saved_access
+    from taposync.remote_live import subscribe
+
+    s, _ = pair_live(dashboard)
+    cid = "camera-2"
+    saved = saved_access(s.get("auto:" + cid))
+    device = saved["device"]
+    cfg = s.cameras()[cid]
+    sync = Sync(s, cid, cfg, threading.Event(), lambda *a, **kw: None, threading.Lock())
+
+    def download(client, *args, **kwargs):
+        relay, v1 = subscribe(s, cid, True)
+        shared, v2 = subscribe(s, cid, True)
+        assert shared is relay and v1 and v2
+        assert subscribe(s, cid, True)[1] is None
+        with s.sd_stream("other-camera"), pytest.raises(MediaBusy), s.sd_stream(device):
+            pytest.fail("overlap")
+        relay.release(v1)
+        assert not relay.stop.is_set()
+        try:
+            return client.pace(None).recv(100)
+        finally:
+            relay.release(v2)
+            assert relay.stop.is_set()
+
+    monkeypatch.setattr(TapoCloud, "download_recording", download)
+    with pytest.raises(MediaBusy):
+        sync.cycle()
+    for _ in range(100):
+        if not s.live_relays:
+            break
+        time.sleep(0.01)
+    assert not s.live_relays and not s.sd_active and not sync.cooldown
+    assert not s.rows("SELECT * FROM sd_saved")
+
+    def resume(client, base, target, start, end, out, progress):
+        assert device in s.sd_active
+        data = ffmpeg(
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x96:rate=15",
+            "-t",
+            3,
+            "-c:v",
+            "libx264",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        )
+        return Path(out).write_bytes(data)
+
+    monkeypatch.setattr(TapoCloud, "download_recording", resume)
+    sync.cycle()
+    sync.cycle()
+    assert len(s.rows("SELECT * FROM sd_saved")) == 1
+    assert len(s.rows("SELECT * FROM clips")) == 1
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_live_private_audio(allow):
+    from taposync.preview import Preview
+    from taposync.remote_live import LiveInput, stream
+
+    video = ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x96:rate=15",
+        "-t",
+        4,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-g",
+        15,
+        "-f",
+        "mpegts",
+        "pipe:1",
+    )
+    # A private audio PID with 170 bytes of G.711 and a five-byte PES timestamp.
+    sound = (
+        b"\x47\x41\xf0\x10\x00\x00\x01\xc0\x00\xb2\x80\x80\x05\x21\x00\x01\x00\x01"
+        + bytes([200]) * 170
+    )
+    packets = (
+        video[i : i + 188] + (sound if i % 376 == 0 else b"")
+        for i in range(0, len(video), 188)
+    )
+    preview = Preview()
+    viewer = preview.subscribe()
+    try:
+        stream(preview, LiveInput(packets, allow), threading.Event())
+        with av.open(io.BytesIO(b"".join(viewer.chunks.queue))) as movie:
+            assert len(movie.streams.audio) == int(allow)
+            assert (
+                sum(1 for _ in movie.decode(**{"audio" if allow else "video": 0})) > 25
+            )
+    finally:
+        preview.close()
+
+
+def test_live_expired_access(dashboard, monkeypatch):
+    _, c = pair_live(dashboard)
+    monkeypatch.setattr(TapoCloud, "discover_cipc_url", lambda *a: None)
+    monkeypatch.setattr(
+        TapoCloud, "post_cipc", lambda *a: {"error_code": -20651, "message": "secret"}
+    )
+    response = c.get("/api/live/camera-2")
+    assert response.status_code == 424 and "Renew" in response.text
+    assert "secret" not in response.text
 
 
 def test_login_region():

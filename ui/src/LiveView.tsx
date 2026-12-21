@@ -3,7 +3,7 @@ import { Maximize, Radio, Volume2, VolumeX } from "lucide-react";
 
 const mime = 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"';
 
-export default function LiveView({ id }) {
+export default function LiveView({ id, remote }) {
   const video = useRef<HTMLVideoElement>(null);
   const [status, setStatus] = useState("Connecting…");
   const [muted, mute] = useState(true);
@@ -28,6 +28,7 @@ export default function LiveView({ id }) {
       if (reconnect) timer = setTimeout(() => retry((n) => n + 1), 4000);
     }
     async function start() {
+      setStatus(remote ? "Connecting to Remote Tapo…" : "Connecting…");
       try {
         const response = await fetch("/api/live/" + id, {
           signal,
@@ -88,11 +89,18 @@ export default function LiveView({ id }) {
       player.load();
       URL.revokeObjectURL(url);
     };
-  }, [id, attempt]);
+  }, [id, attempt, remote]);
 
   return (
     <div className="live-view">
       <video ref={video} autoPlay playsInline muted={muted} />
+      {remote && (
+        <small>
+          Automatic SD downloads for this camera wait while Live view is open.
+          Unfinished clips retry afterward. Live video uses your internet
+          connection outside the hourly limits.
+        </small>
+      )}
       <div className="row">
         {status ? (
           <small role="status">{status}</small>

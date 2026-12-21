@@ -38,9 +38,10 @@ class Viewer:
         self.video = self.output.add_stream_from_template(tracks[0])
         if len(tracks) > 1:
             source = tracks[1].codec_context
-            if source.name == "aac":
+            if source.name == "aac" and source.extradata:
                 self.audio = self.output.add_stream_from_template(tracks[1])
-            elif source.name in ("pcm_alaw", "pcm_mulaw"):
+            elif source.name in ("pcm_alaw", "pcm_mulaw", "aac"):
+                # MPEG-TS carries AAC in ADTS frames without MP4 configuration.
                 self.decoder = av.CodecContext.create(source.name, "r")
                 self.decoder.sample_rate = source.sample_rate
                 self.decoder.layout = source.layout
@@ -80,7 +81,7 @@ class Viewer:
 
 
 class Preview:
-    """One per active RTSP connection. Only the recorder touches PyAV objects."""
+    """One per camera connection. Only its producer touches PyAV objects."""
 
     def __init__(self):
         self.viewers = ()

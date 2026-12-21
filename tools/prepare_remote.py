@@ -47,13 +47,16 @@ for node in source.body:
             )
         ]
         items.append(node)
-audio = next(
-    n
-    for n in ast.walk(ast.parse((UP / "tapo_cloud_app.py").read_text(encoding="utf8")))
-    if isinstance(n, ast.FunctionDef) and n.name == "_extract_mulaw_audio"
-)
-audio.decorator_list = []
-items.append(audio)
+app = ast.parse((UP / "tapo_cloud_app.py").read_text(encoding="utf8"))
+for name in (
+    "_extract_mulaw_audio",
+    "_MulawTsExtractor",
+    "_send_relay_control",
+    "_relay_session_id",
+):
+    (helper,) = [n for n in ast.walk(app) if getattr(n, "name", "") == name]
+    helper.decorator_list = []
+    items.append(helper)
 
 
 class Quiet(ast.NodeTransformer):
@@ -67,6 +70,12 @@ class Quiet(ast.NodeTransformer):
 
 
 code = ast.unparse(Quiet().visit(ast.Module(body=items, type_ignores=[])))
+# Use the same multipart reader with a smaller ceiling for live frames.
+code = code.replace(
+    "buffer: bytearray) -> tuple[str, bytes, dict[str, str]]:",
+    "buffer: bytearray, max_part=64 << 20) -> tuple[str, bytes, dict[str, str]]:",
+).replace("length > 64 << 20", "length > max_part")
+assert "length > max_part" in code and "max_part=64" in code
 code = code.replace(
     "Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))",
     "Path(__file__).resolve().parent",

@@ -4,6 +4,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -126,6 +127,10 @@ def key_for(cid, start):
     )
 
 
+class MediaBusy(Exception):
+    """The physical camera's cloud media connection is in use."""
+
+
 class Store:
     def __init__(self, home):
         self.home = Path(home)
@@ -135,6 +140,8 @@ class Store:
         self.cloud_guard = threading.RLock()
         self.recovery_guard = threading.RLock()
         self.mutex = threading.RLock()
+        self.live_relays = {}
+        self.sd_active = set()
         self.db = sqlite3.connect(
             self.home / "catalog.sqlite", check_same_thread=False, timeout=20
         )
@@ -183,6 +190,19 @@ class Store:
         from .buffer import Pool
 
         self.pool = Pool(self)
+
+    @contextmanager
+    def sd_stream(self, device):
+        # Some firmware has one shared live/SD slot, even across profiles.
+        with self.mutex:
+            if device in self.live_relays or device in self.sd_active:
+                raise MediaBusy()
+            self.sd_active.add(device)
+        try:
+            yield
+        finally:
+            with self.mutex:
+                self.sd_active.remove(device)
 
     def rows(self, sql, params=()):
         with self.mutex:

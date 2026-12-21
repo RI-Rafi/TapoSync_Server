@@ -13,7 +13,7 @@ from fastapi import HTTPException, Request
 from .media import finish
 from .relay import MAX_BYTES, MAX_SECONDS, Notice, Trial, explain
 from .security import machine_only
-from .store import DAY, GB, key_for, protect, reveal
+from .store import DAY, GB, MediaBusy, key_for, protect, reveal
 
 
 class Connection:
@@ -357,7 +357,13 @@ def install_remote(app, security, store, transfer, engine):
                         t.folder = Path(directory)
                         t.pool = store.pool if cfg.storage_mode != "local" else None
                         t.audio = cfg.audio
-                        result = t.download(index, progress)
+                        try:
+                            with store.sd_stream(t.selected["deviceId"]):
+                                result = t.download(index, progress)
+                        except MediaBusy:
+                            raise Notice(
+                                "Camera busy. Close Live view or wait for the current transfer."
+                            ) from None
                         if result["video"] != "h264":
                             raise Notice(
                                 "The dashboard currently supports H.264 imports only."

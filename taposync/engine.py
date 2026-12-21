@@ -49,6 +49,9 @@ class Engine:
     def stop(self):
         self.s.pool.stopping = True
         self.shutdown.set()
+        with self.s.mutex:
+            for relay in self.s.live_relays.values():
+                relay.cancel()
         for wake in self.s.pool.wake.values():
             wake.set()
         for stop, _, _ in list(self.workers.values()):

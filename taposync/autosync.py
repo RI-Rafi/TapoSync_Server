@@ -8,11 +8,11 @@ from datetime import datetime
 from pathlib import Path
 
 from .media import finish
-from .relay import MAX_SECONDS, Trial, Notice
+from .relay import MAX_SECONDS, Notice, Trial
 from .remote import check_target
-from .store import DAY, reveal, key_for
-from .vault import thumbnail
+from .store import DAY, MediaBusy, key_for, reveal
 from .topo_client import TapoCloud, validate_region
+from .vault import thumbnail
 
 
 class Paused(Exception):
@@ -21,6 +21,22 @@ class Paused(Exception):
 
 class Reconnect(Exception):
     pass
+
+
+def saved_access(blob):
+    try:
+        saved = json.loads(reveal(blob))
+        validate_region(saved["region"])
+        return saved
+    except Exception:  # noqa: BLE001 - treat unreadable Windows credentials as expired
+        raise Reconnect() from None
+
+
+def connect(saved):
+    client = TapoCloud()
+    client.token = saved["token"]
+    client.terminal_uuid = saved["terminal"]
+    return client
 
 
 class PacedSocket:
@@ -92,17 +108,11 @@ class Sync:
             blob = self.s.get("auto:" + self.cid)
         if not blob:
             raise Paused()
-        try:
-            saved = json.loads(reveal(blob))
-            validate_region(saved["region"])
-        except Exception:
-            raise Reconnect() from None
+        saved = saved_access(blob)
         t = Trial(None)
         t.stop = self.stop
         t.base = saved["region"]
-        t.transport = TapoCloud()
-        t.transport.token = saved["token"]
-        t.transport.terminal_uuid = saved["terminal"]
+        t.transport = connect(saved)
         t.devices = [{"deviceId": saved["device"], "deviceModel": saved["model"]}]
         return t
 
@@ -175,7 +185,18 @@ class Sync:
                 "Downloading" if percent < 84 else "Checking recording", percent=percent
             )
 
-        t.transport.pace = lambda sock: PacedSocket(sock, self.limit, self.stop, rate)
+        device = t.selected["deviceId"]
+
+        def available_rate():
+            # A paced clip can take many minutes. Yield at the next read, before
+            # verification/publication. The event stays eligible for a full retry.
+            if device in self.s.live_relays:
+                raise MediaBusy()
+            return self.limit()
+
+        t.transport.pace = lambda sock: PacedSocket(
+            sock, available_rate, self.stop, rate
+        )
         model = t.selected["deviceModel"]
         cfg = check_target(self.s, self.cid, clip, model, automatic=True)
         root = self.s.root()
@@ -187,7 +208,8 @@ class Sync:
             t.pool = self.s.pool if cfg.storage_mode != "local" else None
             t.audio = cfg.audio
             t.clips = [clip]
-            result = t.download(0, progress)
+            with self.s.sd_stream(device):
+                result = t.download(0, progress)
             if result["video"] != "h264":
                 raise Notice("Unsupported recording format.")
             while not self.transfer.acquire(timeout=1):
@@ -230,6 +252,8 @@ class Sync:
         self.status("Checking SD card")
         t = self.restore()
         try:
+            if t.devices[0]["deviceId"] in self.s.live_relays:
+                raise MediaBusy()
             clips = self.discover(t)
             self.queue = len(clips)
             started = time.monotonic()
@@ -271,6 +295,11 @@ def run(s, cid, cfg, stop, report, transfer):
                 s.log("recovery", "Remote SD access restored.", cid)
             delay = 5
             wait = 2 if job.queue else 60
+        except MediaBusy:
+            job.speed = 0
+            job.next_history = 0
+            job.status("Waiting for camera")
+            wait = 5
         except Paused:
             job.speed = 0
             job.next_history = 0

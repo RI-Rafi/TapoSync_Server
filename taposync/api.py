@@ -627,17 +627,57 @@ def build(engine: Engine, lan_host=""):
             conversion.release()
 
     @app.get("/api/live/{cid}")
-    def live_view(request: Request, cid: str):
-        camera = s.cameras().get(cid)
-        if not camera or camera.source != "live":
-            raise HTTPException(404, "No local RTSP source.")
-        preview = engine.previews.get(cid)
-        if not camera.enabled or not preview:
-            raise HTTPException(409, "Waiting for an active H.264 recording.")
-        viewer = preview.subscribe()
+    async def live_view(request: Request, cid: str):
+        camera = (await run_in_threadpool(s.cameras)).get(cid)
+        if not camera or camera.source not in ("live", "direct"):
+            raise HTTPException(404, "Live view unavailable.")
+        remote = camera.source == "direct"
+        if remote:
+            from .remote_live import subscribe
+
+            preview, viewer = await run_in_threadpool(subscribe, s, cid, camera.audio)
+        else:
+            preview = engine.previews.get(cid)
+            if not camera.enabled or not preview:
+                raise HTTPException(409, "Waiting for an active H.264 recording.")
+            viewer = preview.subscribe()
         if not viewer:
             raise HTTPException(503, "Live view is busy. Try again shortly.")
-        security.audit(request, "Live view", cid)
+
+        def release():
+            if remote:
+                preview.release(viewer)
+            else:
+                viewer.done.set()
+
+        def authorized():
+            return security.authenticate(request) and (not remote or preview.valid())
+
+        try:
+            await run_in_threadpool(security.audit, request, "Live view", cid)
+            if remote:
+                # Keep HTTP errors actionable until a media stream exists.
+                started = checked = time.monotonic()
+                while viewer.chunks.empty():
+                    if viewer.done.is_set():
+                        raise HTTPException(*preview.failure)
+                    now = time.monotonic()
+                    if now - started > 35:
+                        raise HTTPException(
+                            409, "Waiting for the camera or an SD transfer. Retrying…"
+                        )
+                    if await request.is_disconnected():
+                        raise HTTPException(499, "Viewer disconnected.")
+                    if now - checked >= 1:
+                        if not await run_in_threadpool(authorized):
+                            raise HTTPException(403, "Live access ended.")
+                        checked = now
+                    await asyncio.sleep(0.08)
+                if not await run_in_threadpool(authorized):
+                    raise HTTPException(403, "Live access ended.")
+        except BaseException:
+            release()
+            raise
 
         async def chunks():
             checked = last = time.monotonic()
@@ -647,7 +687,7 @@ def build(engine: Engine, lan_host=""):
                     if now - last > 15:
                         break
                     if now - checked >= 1:
-                        if not await run_in_threadpool(security.authenticate, request):
+                        if not await run_in_threadpool(authorized):
                             break
                         checked = now
                     try:
@@ -658,7 +698,7 @@ def build(engine: Engine, lan_host=""):
                     last = now
                     yield data
             finally:
-                viewer.done.set()
+                release()
 
         return StreamingResponse(chunks(), media_type="video/mp4")
 

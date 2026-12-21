@@ -328,7 +328,8 @@ const note = (
   <div className="hint">
     <CircleHelp />
     Save this source, then open Remote Tapo on the recorder laptop to select SD
-    recordings or enable automatic downloads. Set hourly limits in Bandwidth.
+    recordings. Enable automatic downloads to pair the camera for Live view on
+    Overview. Hourly limits apply to automatic downloads only.
   </div>
 );
 function CameraForm({ camera, close, save, st }) {
@@ -691,8 +692,10 @@ function Graph({ camera, save, compact = false }) {
     </>
   );
 }
-function Card({ c, edit, play, overview }) {
-  const live = overview && c.source === "live";
+function Card({ c, edit, play, overview, pair }) {
+  const remote = c.source === "direct";
+  const live = overview && (c.source === "live" || remote);
+  const paired = remote ? c.automatic : c.enabled;
   const ready = [
     "Recording",
     "Idle",
@@ -701,16 +704,19 @@ function Card({ c, edit, play, overview }) {
     "Checking SD card",
     "Downloading",
     "Checking recording",
+    "Waiting for camera",
   ].includes(c.status);
   return (
     <section className={"camera " + (ready ? "ok" : "")}>
       <div className="picture">
-        {(live ? c.enabled : c.latest) ? (
+        {(live ? paired : c.latest) ? (
           <button
             aria-label={live ? "Live view · " + c.name : "Play last recording"}
             className="poster"
             onClick={() =>
-              play(live ? { live: c.id, name: c.name } : { id: c.latest })
+              play(
+                live ? { live: c.id, name: c.name, remote } : { id: c.latest },
+              )
             }
           >
             {c.latest && (
@@ -758,10 +764,20 @@ function Card({ c, edit, play, overview }) {
             ? "Continuous · " + c.seconds + "s"
             : "Event recordings"}
         </span>
-        <button className="ghost" onClick={() => edit(c)}>
-          <Settings2 />
-          {c.auth || c.folder ? "Configure" : "Set up"}
-        </button>
+        {live && remote && !paired ? (
+          pair ? (
+            <button className="ghost" onClick={pair}>
+              <Globe2 /> Pair for Live view
+            </button>
+          ) : (
+            <small>Pair on the recorder for Live view</small>
+          )
+        ) : (
+          <button className="ghost" onClick={() => edit(c)}>
+            <Settings2 />
+            {c.auth || c.folder || c.automatic ? "Configure" : "Set up"}
+          </button>
+        )}
       </div>
     </section>
   );
@@ -2155,6 +2171,7 @@ function App({ lock }) {
                   edit={edit}
                   play={play}
                   overview={page === 0}
+                  pair={st.local ? () => go(9) : null}
                 />
               ))}
             </div>
@@ -2302,7 +2319,7 @@ function App({ lock }) {
       )}
       {clip?.live && (
         <Modal name={"Live view · " + clip.name} onClose={() => play(null)}>
-          <LiveView id={clip.live} />
+          <LiveView id={clip.live} remote={clip.remote} />
         </Modal>
       )}
       {clip && !clip.live && (

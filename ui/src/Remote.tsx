@@ -138,8 +138,8 @@ export default function Remote({ api, save, st, play, go, refresh, select }) {
       },
       refresh,
       on
-        ? "Allow this recorder to save the authorized Tapo session with Windows encryption and download clips automatically after restarts?"
-        : "Stop automatic downloads and remove this camera’s saved Tapo session?",
+        ? "Save this Tapo session with Windows encryption, enable Live view for signed-in dashboard users and download clips automatically after restarts?"
+        : "Stop automatic downloads and Live view, and remove this camera’s saved Tapo session?",
     );
   const changeRange = (cam, next) =>
     save(
@@ -476,7 +476,8 @@ export default function Remote({ api, save, st, play, go, refresh, select }) {
                 <span>
                   {destination.name} · Fetch completed clips using the hourly
                   schedule, including after an outage. Zero kbps pauses
-                  transfers.
+                  transfers. Pairing also enables Live view on Overview for
+                  signed-in dashboard users.
                 </span>
                 <button
                   disabled={locked}

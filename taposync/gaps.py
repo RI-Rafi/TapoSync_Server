@@ -11,7 +11,7 @@ from .autosync import PacedSocket, Paused, Reconnect, Sync
 from .buffer import Scratch
 from .media import finish
 from .relay import MAX_SECONDS, Clip, Notice
-from .store import DAY, key_for
+from .store import DAY, MediaBusy, key_for
 from .topo_client import TapoCloud
 
 
@@ -149,7 +149,8 @@ class Recovery(Sync):
             prefix="TapoSync-SD-" + self.s.installation + "-"
         ) as folder:
             t.folder = Path(folder)
-            result = t.download(0, progress)
+            with self.s.sd_stream(t.selected["deviceId"]):
+                result = t.download(0, progress)
             path = result["path"]
             try:
                 if (
@@ -291,6 +292,9 @@ def run_once(engine, cid, cfg, blob):
             if s.rows("SELECT 1 FROM sd_gaps WHERE cam=? LIMIT 1", (cid,))
             else "Monitoring live recording"
         )
+    except MediaBusy:
+        delay = 10
+        job.report_gap("Waiting for camera")
     except Paused:
         delay = 120 if not healthy(engine, cid) else 10
         job.report_gap(

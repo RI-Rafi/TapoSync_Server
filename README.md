@@ -39,7 +39,7 @@ Source control contains no runtime profile. Set up the server separately and rec
 1. Use the dashboard on the recorder laptop. In **Cameras**, **Camera 2** defaults to the **Remote Tapo** source and C210 model. Check that model, audio, retention and cloud settings match your intended destination. To use another model, add a Remote Tapo camera profile for it. Keep existing live sources unchanged.
 2. Open **Remote Tapo → Enable for this session** and confirm your TapoSync master password. Sign in with the TP-Link ID used in the Tapo app and enter the app or email verification code if requested. Keep MFA enabled. This login is separate from the camera’s local RTSP account.
 3. Close other Tapo playback sessions. Select the remote camera, then choose a date in the camera’s timezone. The client queries the past week through today. Choose the matching destination and one completed H.264 clip up to five minutes within retention. Select **Download to Recordings**. Check the picture and sound with **Play**. The original remains on the SD card.
-4. Use **Disconnect browser** to end the manual session. Manual access also ends at sign-out, expiration or restart. Remote Tapo is off by default. The feature opens no additional listener. Approved LAN browsers can access imported clips through Recordings but cannot access remote camera sessions.
+4. Use **Disconnect browser** to end the manual session. Manual access also ends at sign-out, expiration or restart. Remote Tapo is off by default. The feature opens no additional listener. Only the recorder can manage Tapo sessions. Approved, signed-in dashboard browsers can view paired cameras and play imported clips.
 
 ### Automatic C225 gap recovery
 
@@ -86,7 +86,12 @@ The dashboard reads the desktop client ID and secret locally. TapoSync requests 
 
 ## Live view
 
-On **Overview**, choose **Live view** on an enabled local RTSP camera. The player waits for a keyframe from the active H.264 recording and starts muted. Use the speaker button for AAC or G.711 audio when recording audio is enabled. Up to two signed-in viewers can share the existing camera connection. Closing the player leaves the recorder running. Live view uses the dashboard's existing access controls and port. Remote Tapo and export folder cards still play their latest recordings. Open **Recordings** to play saved footage from any camera.
+On **Overview**, select **Live view**. Up to two signed-in viewers can share one camera connection. The player waits for an H.264 keyframe and starts muted. Use the speaker for supported AAC or G.711 audio when camera audio is enabled. Live view uses the dashboard's existing access controls and port.
+
+* **Local RTSP** uses the active recording connection. Closing the player leaves recording running.
+* **Remote Tapo** uses the camera paired through **Remote Tapo → Enable automatic downloads** on the recorder. Already paired cameras are ready, even without saved clips. The recorder requests HD video from Tapo only while someone is watching. It keeps preview data in memory and never saves or uploads it. **Stop and forget** removes this access. If the session expires, use **Renew access**.
+* Some Tapo firmware shares one connection for live viewing and SD playback. Live view waits for ongoing manual imports or gap recovery. Automatic SD downloads on that camera yield to Live view and retry unfinished clips from the beginning after the last viewer leaves, subject to the schedule and retention window. The camera keeps its own SD recording settings. Live video uses internet bandwidth outside the hourly download limit. Close the player when finished, especially on slow connections.
+* Remote compatibility depends on camera firmware and the Tapo relay. H.265 and additional media encryption are unsupported. Folder cards still play the latest recording. Open **Recordings** to play saved footage from any camera.
 
 ### RTSP timing and playback
 
