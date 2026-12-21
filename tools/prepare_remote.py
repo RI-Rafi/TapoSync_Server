@@ -92,6 +92,13 @@ code = code.replace(
     "while time.monotonic() < deadline + getattr(sock, 'paced_seconds', 0):",
 )
 code = code.replace("sock.settimeout(3)", "sock.settimeout(20)")
+# Preserve the exact relay protocol and pacing, with an optional file-like sink.
+sink = "with open(out_path, 'wb') as output:"
+assert code.count(sink) == 1
+code = code.replace(
+    sink,
+    "with (contextlib.nullcontext(out_path) if hasattr(out_path, 'write') else open(out_path, 'wb')) as output:",
+)
 regional = "regional_url = str(result['appServerUrl'])"
 assert code.count(regional) == 1
 code = code.replace(

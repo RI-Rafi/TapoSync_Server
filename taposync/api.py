@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Literal
 
@@ -22,6 +23,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import vault
+from .buffer import Scratch
 from .engine import Engine
 from .media import BASE, FFMPEG, finish
 from .security import Access, local, machine_only
@@ -132,7 +134,9 @@ def build(engine: Engine, lan_host=""):
                 (now - 86400, cid),
             )[0]
             latest = s.rows(
-                "SELECT id FROM clips WHERE cam=? AND local=1 ORDER BY start DESC LIMIT 1",
+                """SELECT id FROM clips WHERE cam=? AND (local=1 OR buffered=1 OR
+                EXISTS(SELECT 1 FROM copies WHERE clip=clips.id AND state='ok'))
+                ORDER BY start DESC LIMIT 1""",
                 (cid,),
             )
             rec["latest"] = latest[0]["id"] if latest else None
@@ -165,6 +169,7 @@ def build(engine: Engine, lan_host=""):
             "now": now,
             "started": engine.started,
             "settings": cfg,
+            "buffer": s.pool.snapshot(),
             "used": sum(c["size"] for c in cameras),
             "free": s.free_space(),
             "local": local(request),
@@ -236,6 +241,7 @@ def build(engine: Engine, lan_host=""):
             )
         with s.cloud_guard:
             s.save(cid, Camera.model_validate(data.model_dump()), auth)
+            s.pool.resize()
             if data.source != "direct" or (
                 cid in cameras and cameras[cid].model != data.model
             ):
@@ -251,6 +257,14 @@ def build(engine: Engine, lan_host=""):
     @app.post("/api/settings")
     def settings(request: Request, data: Settings):
         machine_only(request)
+        bounds = s.pool.limits()
+        if (
+            data.buffer_mb != s.settings.buffer_mb
+            and not bounds["min"] <= data.buffer_mb <= bounds["max"]
+        ):
+            raise HTTPException(
+                400, "RAM availability changed. Review the buffer size in Storage."
+            )
         if any(cid not in s.cameras() for cid in data.routes):
             raise HTTPException(400, "Unknown camera in cloud assignments.")
         if (
@@ -265,7 +279,7 @@ def build(engine: Engine, lan_host=""):
             if (
                 engine.workers
                 or any(c.enabled for c in s.cameras().values())
-                or s.rows("SELECT id FROM clips WHERE local=1 LIMIT 1")
+                or s.rows("SELECT id FROM clips WHERE local=1 OR buffered=1 LIMIT 1")
             ):
                 raise HTTPException(
                     409,
@@ -345,6 +359,7 @@ def build(engine: Engine, lan_host=""):
         if not transfer.acquire(blocking=False):
             raise HTTPException(409, "Another clip is being imported.")
         part = None
+        sink = None
         try:
             if s.rows("SELECT id FROM clips WHERE cam=? AND start=?", (cid, start)) or (
                 cam.source == "live"
@@ -360,9 +375,11 @@ def build(engine: Engine, lan_host=""):
                 raise HTTPException(409, "Insufficient recording space.")
             part = s.file(cid + "/inbox/" + secrets.token_hex(12) + ".upload")
             part.parent.mkdir(parents=True, exist_ok=True)
+            if cam.storage_mode != "local":
+                sink = Scratch(s.pool, part)
             received = 0
             async with asyncio.timeout(600):
-                with part.open("xb") as f:
+                with nullcontext(sink) if sink else part.open("xb") as f:
                     async for chunk in request.stream():
                         received += len(chunk)
                         if received > size:
@@ -370,20 +387,24 @@ def build(engine: Engine, lan_host=""):
                         f.write(chunk)
             if received != size:
                 raise HTTPException(400, "Upload interrupted.")
+            if sink:
+                sink.seek(0)
             with av.open(
-                str(part), format="mov", options={"protocol_whitelist": "file"}
+                sink or str(part), format="mov", options={"protocol_whitelist": "file"}
             ) as media:
                 if (
                     not media.streams.video
                     or media.streams.video[0].codec_context.name != "h264"
                 ):
                     raise ValueError()
-            await run_in_threadpool(finish, s, cid, part, start, cam, True)
+            await run_in_threadpool(finish, s, cid, sink or part, start, cam, True)
             s.log("import", "Imported a Tapo app export.", cid)
             return {"ok": True}
         except (ValueError, av.FFmpegError):
             raise HTTPException(400, "Choose a playable H.264 MP4 export.")
         finally:
+            if sink:
+                sink.close()
             if part:
                 part.unlink(missing_ok=True)
             transfer.release()
@@ -393,7 +414,7 @@ def build(engine: Engine, lan_host=""):
         cam: str = "", day: str = "", kind: str = "", before: int = 0, tie: int = 0
     ):
         cond = [
-            "(local=1 OR p.state='ok' OR EXISTS(SELECT 1 FROM copies x WHERE x.clip=c.id AND x.state='ok'))"
+            "(local=1 OR buffered=1 OR EXISTS(SELECT 1 FROM copies x WHERE x.clip=c.id AND x.state='ok'))"
         ]
         route, params = s.settings.route_sql()
         args = list(params)
@@ -422,7 +443,9 @@ def build(engine: Engine, lan_host=""):
             cond.append("(start<? OR (start=? AND c.id<?))")
             args.extend([before, before, tie])
         return s.rows(
-            f"""SELECT c.*,p.state as backup,p.provider as backup_provider FROM clips c LEFT JOIN copies p
+            f"""SELECT c.*,p.state as backup,p.provider as backup_provider,
+            (SELECT group_concat(provider) FROM copies x WHERE x.clip=c.id AND x.state='ok') AS providers
+            FROM clips c LEFT JOIN copies p
             ON p.clip=c.id AND {route} WHERE """
             + " AND ".join(cond)
             + " ORDER BY start DESC,c.id DESC LIMIT 96",
@@ -432,20 +455,27 @@ def build(engine: Engine, lan_host=""):
     @app.post("/api/pin/{clip}")
     def pin(clip: int):
         with s.cloud_guard, s.guard:
-            s.run("UPDATE clips SET pin=1-pin WHERE id=?", (clip,))
+            pending = s.rows(
+                "SELECT path FROM clips WHERE id=? AND buffered=1", (clip,)
+            )
+            if pending:
+                s.pool.spill(pending[0]["path"])
+            s.run("UPDATE clips SET pin=1-pin, fallback=0 WHERE id=?", (clip,))
         return {"ok": True}
 
     conversion = threading.Lock()
 
-    def compatibility(file):
-        if file.stat().st_size > 128 * 1024 * 1024:
+    def compatibility(file, data=None):
+        if (len(data) if data is not None else file.stat().st_size) > 128 * 1024 * 1024:
             raise HTTPException(413, "Use Save clip for larger recordings.")
         if not conversion.acquire(False):
             raise HTTPException(409, "A recording is already being converted.")
         try:
             with vault.budget:
                 raw = (
-                    vault.open_media(s, file)
+                    data
+                    if data is not None
+                    else vault.open_media(s, file)
                     if file.suffix == ".enc"
                     else file.read_bytes()
                 )
@@ -559,20 +589,104 @@ def build(engine: Engine, lan_host=""):
         download: bool = False,
         compatible: bool = False,
     ):
-        row = s.rows("SELECT * FROM clips WHERE id=?", (clip,))
-        if row:
-            file = s.file(row[0]["path"])
+        rows = s.rows("SELECT * FROM clips WHERE id=?", (clip,))
+        if not rows:
+            raise HTTPException(404, "Recording unavailable.")
+        row = rows[0]
+        name = Path(row["path"])
+        if kind == "video":
+            security.playback(request, clip, download)
+        try:
+            file = s.file(row["path"])
             if kind == "thumb":
                 file = vault.thumbnail(file)
-            if file.is_file():
-                if kind == "video":
-                    security.playback(request, clip, download)
-                    if compatible and not download:
-                        return compatibility(file)
+            if (kind == "thumb" or row["local"]) and file.is_file():
+                if kind == "video" and compatible and not download:
+                    return compatibility(file)
                 if file.suffix == ".enc":
                     return vault.serve(s, file, request, kind == "video", download)
                 return FileResponse(file, filename=file.name if download else None)
-        raise HTTPException(404, "No local copy")
+        except OSError:
+            pass
+        if kind == "thumb":
+            raise HTTPException(404, "Thumbnail unavailable.")
+
+        def respond(raw):
+            try:
+                if name.suffix == ".enc":
+                    raw = vault.decrypt(s, raw)
+            except vault.InvalidTag:
+                raise HTTPException(409, "Recording failed its integrity check.")
+            if compatible and not download:
+                return compatibility(name, raw)
+            return vault.serve_bytes(
+                raw, name.name.removesuffix(".enc"), request, True, download
+            )
+
+        with s.guard:
+            pending = s.pool.held.get(row["path"])
+        if pending:
+            return respond(pending[1])
+        backups = s.rows(
+            """SELECT * FROM copies WHERE clip=? AND state='ok'
+            ORDER BY provider=? DESC,provider""",
+            (clip, s.settings.destination(row["cam"])),
+        )
+        for copy in backups:
+            worker = engine.clouds.get(copy["provider"])
+            if not worker or row["size"] != copy["size"]:
+                continue
+            item = {**row, **copy}
+            try:
+                if name.suffix == ".enc" or (compatible and not download):
+                    if compatible and not download and row["size"] > 128 * 1024**2:
+                        raise HTTPException(413, "Use Save clip for larger recordings.")
+                    with vault.budget, worker.playback(item) as chunks:
+                        raw = b"".join(chunks)
+                    return respond(raw)
+                region = vault.byte_range(row["size"], name.name, request, download)
+                if isinstance(region, Response):
+                    return region
+                start, end, status, headers = region
+                headers["Content-Length"] = str(end - start + 1)
+
+                def stream(
+                    worker=worker, item=item, start=start, end=end, status=status
+                ):
+                    with worker.playback(
+                        item, start, end if status == 206 else None
+                    ) as chunks:
+                        yield from chunks
+
+                chunks = stream()
+                head = next(chunks)
+
+                async def send(head=head, chunks=chunks):
+                    from starlette.concurrency import iterate_in_threadpool
+
+                    try:
+                        yield head
+                        async for block in iterate_in_threadpool(chunks):
+                            yield block
+                    finally:
+                        await run_in_threadpool(chunks.close)
+
+                return StreamingResponse(
+                    send(), status_code=status, headers=headers, media_type="video/mp4"
+                )
+            except (
+                OSError,
+                ValueError,
+                httpx.HTTPError,
+                StopIteration,
+                subprocess.SubprocessError,
+            ):
+                continue
+        if backups:
+            raise HTTPException(
+                503, "Cloud copy unavailable. Check account access and connectivity."
+            )
+        raise HTTPException(404, "Recording unavailable.")
 
     if (BASE / "ui" / "dist").exists():
         app.mount(

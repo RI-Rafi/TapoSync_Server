@@ -17,6 +17,8 @@
 !/taposync/cloud.py
 !/taposync/engine.py
 !/taposync/media.py
+!/taposync/buffer.py
+!/tests/test_buffer.py
 !/taposync/preview.py
 !/taposync/security.py
 !/taposync/store.py

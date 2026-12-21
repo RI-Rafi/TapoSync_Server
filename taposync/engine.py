@@ -1,4 +1,5 @@
 import datetime as dt
+import queue
 import threading
 import time
 
@@ -41,14 +42,27 @@ class Engine:
         ]
 
     def stop(self):
+        self.s.pool.stopping = True
         self.shutdown.set()
+        for wake in self.s.pool.wake.values():
+            wake.set()
         for stop, _, _ in list(self.workers.values()):
             stop.set()
+        try:
+            self.s.pool.maintain()
+        except OSError:
+            self.s.log(
+                "warning", "Unable to flush all RAM recordings to disk. Retrying."
+            )
         deadline = time.time() + 15
         for thread in self.threads + [t for _, t, _ in list(self.workers.values())]:
             thread.join(max(0, deadline - time.time()))
-        for c in self.clouds.values():
-            c.close()
+        try:
+            self.s.pool.maintain()
+            self.finalize_ram()
+        finally:
+            for c in self.clouds.values():
+                c.close()
 
     def camera_loop(self, cid, cfg, stop):
         last = self.s.get("last:" + cid, 0)
@@ -110,6 +124,7 @@ class Engine:
 
     def recover(self):
         root = self.s.root()
+        self.s.pool.recover()
         from .autosync import recover_sd
 
         try:
@@ -136,7 +151,28 @@ class Engine:
                         cid,
                     )
 
+    def finalize_ram(self):
+        while True:
+            try:
+                cid, cfg, start, scratch = self.s.pool.ready.get_nowait()
+            except queue.Empty:
+                return
+            if self.shutdown.is_set():
+                scratch.spill()
+                scratch.close()
+                scratch.path.replace(scratch.path.with_suffix(".ready"))
+                continue
+            try:
+                finish(self.s, cid, scratch, start, cfg)
+            except Exception as exc:
+                self.s.log(
+                    "warning",
+                    f"Buffer conversion interrupted ({type(exc).__name__}). Check archive.",
+                    cid,
+                )
+
     def finalize(self):
+        self.finalize_ram()
         cams = self.s.cameras()
         root = self.s.root()
         for cid, cfg in cams.items():
@@ -194,11 +230,12 @@ class Engine:
                             ident,
                         )
                 if now - last >= 10:
+                    self.s.pool.maintain()
                     self.s.set("heartbeat", now)
                     self.s.run("DELETE FROM sd_saved WHERE start<?", (now - 33 * DAY,))
                     self.s.cleanup(now)
                     self.s.run("DELETE FROM events WHERE ts<?", (now - 60 * DAY,))
-                    for r in self.s.rows("""SELECT id,path FROM clips WHERE local=0 AND pin=0
+                    for r in self.s.rows("""SELECT id,path FROM clips WHERE local=0 AND buffered=0 AND pin=0
                        AND NOT EXISTS (SELECT 1 FROM copies WHERE clip=clips.id AND state='ok') LIMIT 100"""):
                         thumbnail(self.s.file(r["path"])).unlink(missing_ok=True)
                         self.s.run("DELETE FROM copies WHERE clip=?", (r["id"],))
@@ -216,7 +253,9 @@ class Engine:
 
     def cloud_loop(self, cloud):
         delay = 5
+        wake = self.s.pool.wake[cloud.provider]
         while not self.shutdown.is_set():
+            wake.clear()
             try:
                 wait = cloud.tick()
                 if delay > 5:
@@ -224,6 +263,12 @@ class Engine:
                 delay = 5
             except Exception as e:  # noqa: BLE001 - supervisor logs the fault and retries the worker
                 cloud.state["status"] = "Retrying"
+                try:
+                    self.s.pool.maintain(failed=cloud.provider)
+                except OSError:
+                    self.s.log(
+                        "warning", "SSD fallback unavailable. Check the archive drive."
+                    )
                 if cloud.backend and cloud.backend.process.poll() is not None:
                     cloud.close()
                 if delay == 5:
@@ -233,4 +278,7 @@ class Engine:
                     )
                 wait = delay
                 delay = min(delay * 2, 120)
-            self.shutdown.wait(wait)
+            if delay == 5:
+                wake.wait(wait)
+            else:
+                self.shutdown.wait(wait)

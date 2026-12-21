@@ -183,6 +183,8 @@ class Sync:
             prefix="TapoSync-SD-" + self.s.installation + "-"
         ) as tmp:
             t.folder = Path(tmp)
+            t.pool = self.s.pool if cfg.storage_mode != "local" else None
+            t.audio = cfg.audio
             t.clips = [clip]
             result = t.download(0, progress)
             if result["video"] != "h264":

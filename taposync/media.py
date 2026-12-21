@@ -1,18 +1,21 @@
 import datetime as dt
 import hashlib
+import io
 import os
 import re
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import quote
 
 import av
 from PIL import ImageChops
 
+from .buffer import Scratch, atomic_write
 from .store import DAY, key_for
-from .vault import seal, thumbnail
+from .vault import encrypt, seal, thumbnail
 
 BASE = (
     Path(sys.executable).parent
@@ -46,13 +49,13 @@ def ffmpeg(*args, timeout=120):
     return result.stdout
 
 
-def analyse(path, thumb, sensitivity, delayed=False):
+def analyse(path, thumb, sensitivity, delayed=False, event=False):
     # Decode twice per second at most for the comparison. A global exposure
     # transition is treated as motion, favouring evidence retention.
     prev = None
-    motion = False
+    motion = event
     with av.open(
-        str(path),
+        path if isinstance(path, Scratch) else str(path),
         options={
             "protocol_whitelist": "file",
             "format_whitelist": "nut,mov,matroska,webm,mpegts",
@@ -97,7 +100,186 @@ def analyse(path, thumb, sensitivity, delayed=False):
     return length, motion
 
 
+def remux(raw, target, audio, *, seconds=None, private=None):
+    """Copy encoded video into seekable MP4. Handle G.711 in memory."""
+    raw.seek(0)
+    with (
+        av.open(
+            raw,
+            options={
+                "format_whitelist": "nut,mov,matroska,webm,mpegts",
+                "protocol_whitelist": "file",
+            },
+        ) as src,
+        av.open(
+            target,
+            mode="w",
+            format="mp4",
+            options={
+                "movflags": "frag_keyframe+delay_moov+default_base_moof",
+                "frag_duration": "2000000",
+            },
+        ) as dst,
+    ):
+        video = src.streams.video[0]
+        picture = dst.add_stream_from_template(video)
+        sound = (
+            next(
+                (
+                    a
+                    for a in src.streams.audio
+                    if a.codec_context
+                    and a.codec_context.name
+                    in ("aac", "aac_latm", "pcm_alaw", "pcm_mulaw", "opus", "ac3")
+                ),
+                None,
+            )
+            if audio
+            else None
+        )
+        tracks = [video] + ([sound] if sound else [])
+        copy_audio = sound and sound.codec_context.name == "aac" and not seconds
+        encoder = None
+        extra = None
+        if copy_audio:
+            output_audio = dst.add_stream_from_template(sound)
+        elif sound or private:
+            encoder = dst.add_stream(
+                "aac",
+                rate=32000,
+                layout="mono"
+                if not sound or sound.codec_context.channels == 1
+                else "stereo",
+            )
+            encoder.codec_context.bit_rate = 64000
+            if private:
+                pcm, rate = private
+                extra = av.open(
+                    io.BytesIO(pcm), format="mulaw", options={"sample_rate": str(rate)}
+                )
+        origin = None
+        audio_frames = iter(extra.decode(audio=0)) if extra else iter(())
+        next_audio = next(audio_frames, None)
+        try:
+            for packet in src.demux(*tracks):
+                if packet.dts is None or packet.pts is None:
+                    continue
+                if origin is None:
+                    if packet.stream != video:
+                        continue
+                    origin = packet.dts * packet.time_base
+                    # B frames can put the first display time after decode time.
+                    # Trim relay padding relative to the first displayed frame.
+                    cutoff = (
+                        packet.pts * packet.time_base + seconds if seconds else None
+                    )
+                if cutoff is not None and packet.pts * packet.time_base >= cutoff:
+                    continue
+                offset = round(origin / packet.time_base)
+                packet.dts -= offset
+                packet.pts -= offset
+                if packet.dts < 0:
+                    continue
+                if packet.stream == video:
+                    while (
+                        next_audio is not None
+                        and (next_audio.time or 0) <= packet.dts * packet.time_base
+                    ):
+                        if next_audio.time is None or next_audio.time < seconds:
+                            dst.mux(encoder.encode(next_audio))
+                        next_audio = next(audio_frames, None)
+                    packet.stream = picture
+                    dst.mux(packet)
+                elif copy_audio:
+                    packet.stream = output_audio
+                    dst.mux(packet)
+                elif encoder:
+                    for frame in packet.decode():
+                        dst.mux(encoder.encode(frame))
+            while next_audio is not None and (next_audio.time or 0) < seconds:
+                dst.mux(encoder.encode(next_audio))
+                next_audio = next(audio_frames, None)
+            if encoder:
+                dst.mux(encoder.encode(None))
+        finally:
+            if extra:
+                extra.close()
+    target.seek(0)
+
+
 def finish(store, cid, path, start, cfg, event=False):
+    if isinstance(path, Scratch):
+        try:
+            return finish_buffer(store, cid, path, start, cfg, event)
+        except Exception:
+            if path.path.suffix == ".nut" and not path.stream.closed:
+                path.spill()
+                path.close()
+                path.path.replace(path.path.with_suffix(".ready"))
+            raise
+        finally:
+            path.close()
+    return finish_disk(store, cid, path, start, cfg, event)
+
+
+def finish_buffer(store, cid, raw, start, cfg, event):
+    encrypted = bool(store.get("encrypt"))
+    rel = key_for(cid, start) + (".mp4.enc" if encrypted else ".mp4")
+    out = store.file(rel)
+    out.parent.mkdir(exist_ok=True, parents=True)
+    thumb = thumbnail(out)
+    # Remote Tapo already produced and fully decoded a verified MP4.
+    if raw.path.suffix == ".mp4" and cfg.source == "direct":
+        target = raw
+    else:
+        target = Scratch(store.pool, out.with_suffix(".mux"))
+        try:
+            remux(raw, target, cfg.audio)
+        except Exception:
+            target.close()
+            target.path.unlink(missing_ok=True)
+            raw.spill()
+            raw.close()
+            return finish_disk(store, cid, raw.path, start, cfg, event)
+    try:
+        target.seek(0)
+        jpeg = io.BytesIO()
+        length, motion = analyse(
+            target,
+            jpeg,
+            cfg.sensitivity,
+            bool(re.search(r"\bC210\b", cfg.model, re.I)),
+            event,
+        )
+        image = jpeg.getvalue()
+        atomic_write(thumb, encrypt(store, image) if encrypted else image)
+        if target.disk or (
+            encrypted and store.pool.used + 2 * target.size > store.pool.limit
+        ):
+            target.spill()
+            target.close()
+            if encrypted:
+                seal(store, target.path, out)
+                target.path.unlink(missing_ok=True)
+            else:
+                with target.path.open("rb+") as f:
+                    os.fsync(f.fileno())
+                target.path.replace(out)
+            data = None
+        else:
+            data = target.read_bytes()
+            target.close()
+            if encrypted:
+                data = encrypt(store, data)
+        publish(store, cid, cfg, rel, out, start, length, motion, event, data)
+    finally:
+        target.close()
+    if raw.disk:
+        raw.close()
+        raw.path.unlink(missing_ok=True)
+
+
+def finish_disk(store, cid, path, start, cfg, event=False):
     encrypted = bool(store.get("encrypt"))
     rel = key_for(cid, start) + (".mp4.enc" if encrypted else ".mp4")
     out = store.file(rel)
@@ -157,6 +339,7 @@ def finish(store, cid, path, start, cfg, event=False):
             preview,
             cfg.sensitivity,
             bool(re.search(r"\bC210\b", cfg.model, re.I)),
+            event,
         )
         if encrypted:
             seal(store, preview, thumb)
@@ -165,6 +348,11 @@ def finish(store, cid, path, start, cfg, event=False):
         if encrypted:
             tmp.unlink(missing_ok=True)
             preview.unlink(missing_ok=True)
+    publish(store, cid, cfg, rel, out, start, length, motion, event)
+    path.unlink(missing_ok=True)
+
+
+def publish(store, cid, cfg, rel, out, start, length, motion, event, data=None):
     # Conservatively treat footage around a camera disconnect as an event.
     if not event and store.rows(
         "SELECT id FROM events WHERE kind IN ('warning','recovery') AND cam=? AND ts BETWEEN ? AND ? LIMIT 1",
@@ -172,10 +360,36 @@ def finish(store, cid, path, start, cfg, event=False):
     ):
         event = True
     with store.guard, store.mutex, store.db as db:
+        if db.execute(
+            "SELECT 1 FROM clips WHERE cam=? AND start=?", (cid, start)
+        ).fetchone():
+            return
+        p = store.settings.destination(cid)
+        eligible = p != "none" and cfg.needs_cloud(
+            {"start": start, "motion": motion or event}, time.time()
+        )
+        fallback = cfg.storage_mode == "cloud" and eligible
+        buffered = False
+        if data is not None:
+            if fallback and p not in store.pool.unavailable and store.get("cloud:" + p):
+                buffered = store.pool.hold(rel, cid, data)
+            if not buffered:
+                atomic_write(out, data)
+        size = len(data) if data is not None else out.stat().st_size
         db.execute(
-            """INSERT OR IGNORE INTO clips(cam,start,seconds,path,size,motion)
-            VALUES(?,?,?,?,?,?)""",
-            (cid, start, length, rel, out.stat().st_size, int(motion or event)),
+            """INSERT INTO clips(cam,start,seconds,path,size,motion,local,buffered,fallback)
+            VALUES(?,?,?,?,?,?,?,?,?)""",
+            (
+                cid,
+                start,
+                length,
+                rel,
+                size,
+                int(motion or event),
+                int(not buffered),
+                int(buffered),
+                int(fallback),
+            ),
         )
         if motion or event:
             # Keep both sides of the event, also when finalization is out of order.
@@ -192,7 +406,8 @@ def finish(store, cid, path, start, cfg, event=False):
             db.execute(
                 "UPDATE clips SET motion=2 WHERE cam=? AND start=?", (cid, start)
             )
-    path.unlink(missing_ok=True)
+    if eligible:
+        store.pool.wake[p].set()
 
 
 def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None):
@@ -200,6 +415,7 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None)
     tracks = [video] + (list(media.streams.audio[:1]) if cfg.audio else [])
     output = None
     current = None
+    scratch = None
     stamps = {}
     start = 0
     first = None
@@ -207,10 +423,18 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None)
     lastvideo = time.monotonic()
 
     def close():
-        nonlocal output
+        nonlocal output, scratch
         if output is not None:
             old, output = output, None
             old.close()
+            if scratch:
+                if not scratch.disk and not stop.is_set() and not store.pool.stopping:
+                    store.pool.ready.put((cid, cfg, start, scratch))
+                    scratch = None
+                    return
+                scratch.spill()
+                scratch.close()
+                scratch = None
             if current.exists():
                 current.replace(current.with_suffix(".ready"))
 
@@ -247,6 +471,8 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None)
                 current = store.file(key_for(cid, start) + ".nut")
                 while (
                     current.exists()
+                    or current.with_suffix(".jpg").exists()
+                    or current.with_suffix(".jpg.enc").exists()
                     or current.with_suffix(".mp4").exists()
                     or current.with_suffix(".mp4.enc").exists()
                     or current.with_suffix(".ready").exists()
@@ -254,8 +480,13 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None)
                     start += 1
                     current = store.file(key_for(cid, start) + ".nut")
                 current.parent.mkdir(exist_ok=True, parents=True)
+                if cfg.storage_mode != "local":
+                    scratch = Scratch(store.pool, current)
                 output = av.open(
-                    str(current), "w", format="nut", options={"flush_packets": "1"}
+                    scratch if scratch is not None else str(current),
+                    "w",
+                    format="nut",
+                    options={"flush_packets": "1"},
                 )
                 streams = {s.index: output.add_stream_from_template(s) for s in tracks}
                 first = pts
@@ -318,7 +549,7 @@ def timestamp(src):
     raise ValueError("Timestamp missing")
 
 
-def paced_copy(src, part, speed, stop, report):
+def paced_copy(src, part, speed, stop, report, sink=None):
     # A shared folder may be on a network. Read in paced blocks and keep
     # durable progress across restarts. Only this copy is rate limited.
     size = src.stat().st_size
@@ -326,7 +557,10 @@ def paced_copy(src, part, speed, stop, report):
     if offset > size:
         part.unlink()
         offset = 0
-    with src.open("rb", buffering=0) as inp, part.open("ab", buffering=0) as dest:
+    with (
+        src.open("rb", buffering=0) as inp,
+        nullcontext(sink) if sink else part.open("ab", buffering=0) as dest,
+    ):
         inp.seek(offset)
         while offset < size:
             if stop.is_set():
@@ -349,7 +583,8 @@ def paced_copy(src, part, speed, stop, report):
                 speed=round(len(block) * 8 / 1000 / max(0.001, time.monotonic() - tic)),
                 remaining=size - offset,
             )
-        os.fsync(dest.fileno())
+        if not sink:
+            os.fsync(dest.fileno())
     return True
 
 
@@ -391,16 +626,27 @@ def inbox(store, cid, cfg, stop, report):
             def speed():
                 return store.cameras()[cid].speed(time.time())
 
-            if not paced_copy(src, part, speed, stop, report):
+            sink = (
+                Scratch(store.pool, part)
+                if cfg.storage_mode != "local" and not part.exists()
+                else None
+            )
+            if not paced_copy(src, part, speed, stop, report, sink):
+                if sink:
+                    sink.close()
                 return
             if src.stat().st_mtime_ns != stat.st_mtime_ns:
+                if sink:
+                    sink.close()
                 part.unlink(missing_ok=True)
                 continue
             if not store.rows(
                 "SELECT id FROM clips WHERE cam=? AND start=?", (cid, start)
             ):
-                finish(store, cid, part, start, cfg, event=True)
+                finish(store, cid, sink or part, start, cfg, event=True)
             else:
+                if sink:
+                    sink.close()
                 part.unlink(missing_ok=True)
             store.run("INSERT OR IGNORE INTO imported VALUES(?,?)", (cid, fid))
             report(

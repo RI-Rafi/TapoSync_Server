@@ -307,6 +307,8 @@ def install_remote(app, security, store, transfer, engine):
                         prefix="TapoSync-SD-" + store.installation + "-"
                     ) as directory:
                         t.folder = Path(directory)
+                        t.pool = store.pool if cfg.storage_mode != "local" else None
+                        t.audio = cfg.audio
                         result = t.download(index, progress)
                         if result["video"] != "h264":
                             raise Notice(
@@ -326,7 +328,7 @@ def install_remote(app, security, store, transfer, engine):
                             (cid, clip.start),
                         )
                     row = store.rows(
-                        "SELECT id FROM clips WHERE cam=? AND start=? AND local=1",
+                        "SELECT id FROM clips WHERE cam=? AND start=?",
                         (cid, clip.start),
                     )[0]
                     conn.view = {

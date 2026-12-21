@@ -80,6 +80,20 @@ On **Overview**, choose **Live view** on an enabled local RTSP camera. The playe
 
 ## Storage and backup
 
+In **Cameras → Configure**, choose **Recording storage** independently for each camera. Hover over a choice or focus it with the keyboard to see how it works. Changing modes applies to new recordings. Existing local archives keep their retention rules.
+
+| Recording storage | While recording or downloading | After the clip is ready |
+|---|---|---|
+| Local First (default) | Stage on disk for better crash recovery | Keep the local video and upload eligible clips |
+| RAM First | Stage and package in memory when possible | Keep the finished local video and upload eligible clips from disk |
+| Cloud First | Stage in memory and prioritize upload to the assigned account | Release the video buffer after the remote size and object ID are verified and the catalog is updated. Keep thumbnails locally |
+
+**Cloud mode** determines which clips qualify. Use **Full backup** to send every clip. Cloud First keeps ineligible footage locally. With no provider selected, recording continues locally. An unlinked, full or unavailable provider, slow uploads and memory pressure can leave a temporary SSD copy. The app retries eligible uploads and removes only its unprotected fallback after successful verification. Protect important clips before rotation. For a permanent local recording history, use Local First or RAM First.
+
+**Storage → RAM buffer** shows Windows memory availability and sets a shared recording budget in 32 MB steps. The starting target is 256 MB. Two configured cameras have a 128 MB minimum and a 1024 MB ceiling when memory permits. Each extra camera adds 64 MB to the minimum and 256 MB to the ceiling, capped at 2048 and 4096 MB respectively. The slider also considers available physical memory. No memory is preallocated. At 75% usage the app starts moving pending uploads to disk. Under low memory or when a recording will not fit, it uses disk staging. Processing, the browser, encryption and the uploader can temporarily use additional memory. Windows paging, thumbnails, settings and catalog updates still cause some SSD writes.
+
+**Recordings** lists each tracked location, including copies on previously assigned providers. Playback and Save clip prefer a local file, then the pending RAM copy, then a verified cloud copy from a linked account. If needed, try compatibility playback. Plain cloud playback supports byte ranges. Encrypted clips are authenticated in memory before playback. A disconnected account or externally deleted file can make a catalog entry unavailable. Unlinking an account removes its tracking records and leaves the remote files intact.
+
 Choose **Configure → Camera color** to pick a preset or a custom color. The storage bars in Overview, Storage and Cloud backup show each camera's share of the allocated space in camera order. Gray is unused allocation. The legend lists the size for each camera. Local totals count archived recordings still on disk. Google Drive and MEGA count successful copies tracked by TapoSync, even after the local copy expires or you change destinations. Files outside TapoSync and changes made directly in the provider are not reflected in those totals.
 
 The local recorder preserves the H.264 bitstream. AAC audio is copied when present and other audio is converted to AAC for playback. Segments begin at keyframes, so nominal 10, 30 or 60 second cuts vary. Start times use the Windows host clock. Each camera has its own year/month/day folders and timestamp-only MP4 and JPEG names. The three-day setting is a maximum age. Local and cloud storage rotate independently. Available recording time depends on the combined bitrate and usable space.
@@ -91,7 +105,9 @@ The local recorder preserves the H.264 bitstream. AAC audio is copied when prese
 | Motion only | Detected events and adjacent clips |
 | Local only | Disable cloud management for this camera, leaving existing remote files untouched |
 
-Hybrid and Motion use changes in sampled frames. Shadows, lighting and camera movement can generate false positives. Brief or distant movements may be missed. Exported events count as motion. Use Full backup when every segment matters. Pins protect existing copies from automatic rotation and can fill the disk. Pinning cannot recover a deleted file. The app verifies upload size and tracks the provider object ID for cleanup. Download cloud-only footage from the provider. For encrypted copies use the recovery instructions below. The app does not empty Trash or delete originals from the camera or watched export folder.
+Hybrid and Motion use changes in sampled frames. Shadows, lighting and camera movement can generate false positives. Brief or distant movements may be missed. Exported events count as motion. Use Full backup when every segment matters. Pins protect existing copies from automatic rotation and can fill the disk. Pinning cannot recover a deleted file.
+
+For each provider, open **Cloud backup → Manage account**, enable **Automatic cloud cleanup** and save. Deletion is permanent and can remove your only video copy. The recorder checks the installation path, provider object ID and size. It removes expired clips and makes room for incoming footage starting with the oldest eligible recordings on the oldest day. It stops when enough space has been reclaimed. Google Drive and MEGA deletions bypass Trash. Existing trash, unrelated files, protected clips and originals on the camera or in the export folder stay untouched.
 
 Under **Cloud backup**, give both cameras the same destination to share one account, or select Google Drive for one and MEGA for the other. **Manage account** selects the account to connect or configure. **Default destination** applies to cameras without an override. Choose **No cloud** for a camera to pause its uploads. Local only mode also disables uploads. Each provider has a separate limit, reserve, cleanup switch and retry queue. A reassignment can upload existing eligible footage to the new account. Copies on the previously assigned account are left alone while unassigned.
 
@@ -120,6 +136,10 @@ python Recover.py TapoSync-recovery.key clip.mp4.enc restored.mp4
 ```
 
 ## Load shedding and restart
+
+* On battery power at 10% or below, or when Windows reports a critical battery, the recorder tries to flush queued video to the SSD and switches new data to disk until the low-battery condition clears. This requires a working recording drive and time to write before power is lost.
+
+* Normal shutdown flushes pending video to the SSD when available. Abrupt power loss can destroy any clip still only in RAM, including the current segment. On restart the recorder reconciles unfinished RAM entries and lets automatic SD downloads rediscover missing footage within the selected date range and retention period. Live RTSP gaps still require independent SD footage and manual recovery.
 
 * Camera or router offline — RTSP retries after 2, 4, 8 seconds and so on up to 60 seconds. Recent segments around an interruption are treated as events. A partial segment is closed when possible. No system can recover images that an unpowered camera never captured.
 * Internet offline — local recording continues while the LAN is available. Eligible pending uploads are derived from the persistent SQLite catalog, and failures retry. A partial watched-folder import resumes from its saved byte count if its source has not changed.

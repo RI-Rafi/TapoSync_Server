@@ -1,6 +1,8 @@
 """Read-only Tapo SD recording access and media validation."""
 
 from __future__ import annotations
+
+import io
 import re
 import shutil
 import subprocess
@@ -12,9 +14,10 @@ from datetime import datetime
 from pathlib import Path
 
 import av
-from .topo_client import TapoCloud, error_code, _extract_mulaw_audio
 
-from .media import FFMPEG
+from .buffer import Scratch
+from .media import FFMPEG, remux
+from .topo_client import TapoCloud, _extract_mulaw_audio, error_code
 
 MAX_SECONDS = 300
 MAX_BYTES = 256 * 1024**2
@@ -72,7 +75,9 @@ def parse_clips(day):
 def verify(path):
     """Decode the entire output; count samples rather than trusting container duration."""
     with av.open(
-        str(path), format="mov", options={"protocol_whitelist": "file"}
+        path if isinstance(path, Scratch) else str(path),
+        format="mov",
+        options={"protocol_whitelist": "file"},
     ) as media:
         streams = media.streams
         if not streams.video:
@@ -181,6 +186,10 @@ def package(raw, clip, temp, progress):
         stderr=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
+    return verify_package(target, seconds, progress)
+
+
+def verify_package(target, seconds, progress):
     progress(93, "Decoding all frames and checking duration")
     result = verify(target)
     margin = min(3, max(0.45, seconds * 0.1))
@@ -189,11 +198,16 @@ def package(raw, clip, temp, progress):
             f"Received {result['seconds']:.1f} of {seconds} seconds. Incomplete clip discarded. Close Tapo playback and retry."
         )
     result["ok"] = result["audio"] > 0 and abs(result["audio"] - seconds) <= margin
-    result["size"] = target.stat().st_size
+    result["size"] = (
+        target.size if isinstance(target, Scratch) else target.stat().st_size
+    )
     return target, result
 
 
 class Trial:
+    pool = None
+    audio = True
+
     def __init__(self, folder, factory=TapoCloud):
         self.factory = factory
         self.folder = folder
@@ -301,6 +315,7 @@ class Trial:
         with tempfile.TemporaryDirectory(prefix=".pending-", dir=self.folder) as d:
             temp = Path(d)
             raw = temp / "stream.ts"
+            sink = Scratch(self.pool, raw) if self.pool else None
             tick = time.monotonic()
             last = -1
 
@@ -308,22 +323,89 @@ class Trial:
                 nonlocal last
                 if self.stop.is_set():
                     raise Notice("Download stopped. No new clip was kept.")
-                if raw.exists() and raw.stat().st_size > MAX_BYTES:
+                if (
+                    sink.size if sink else raw.stat().st_size if raw.exists() else 0
+                ) > MAX_BYTES:
                     raise Notice("The transfer exceeded 256 MB and was stopped.")
                 if n != last:
                     report(n, message)
                     last = n
 
             progress(4, "Requesting playback")
-            received = self.transport.download_recording(
-                self.base,
-                self.selected,
-                clip.start,
-                clip.end,
-                str(raw),
-                progress=progress,
-            )
+            try:
+                received = self.transport.download_recording(
+                    self.base,
+                    self.selected,
+                    clip.start,
+                    clip.end,
+                    sink if sink else str(raw),
+                    progress=progress,
+                )
+            except Exception:
+                if sink:
+                    sink.close()
+                raise
             elapsed = time.monotonic() - tick
+            if sink and received and sink.size == received and not sink.disk:
+                self.stage = "media"
+                target = Scratch(self.pool, dest)
+                try:
+                    progress(84, "Checking audio format")
+                    private = None
+                    if self.audio:
+                        sink.seek(0)
+                        with av.open(sink, format="mpegts") as media:
+                            native = any(
+                                a.codec_context
+                                and a.codec_context.name
+                                in (
+                                    "aac",
+                                    "aac_latm",
+                                    "pcm_alaw",
+                                    "pcm_mulaw",
+                                    "opus",
+                                    "ac3",
+                                )
+                                for a in media.streams.audio
+                            )
+                        if not native:
+                            pcm = io.BytesIO()
+                            pcm.write_bytes = pcm.write
+                            samples = _extract_mulaw_audio(sink, pcm)
+                            rate = min(
+                                (8000, 16000),
+                                key=lambda hz: abs(samples / hz - clip.seconds),
+                            )
+                            if samples and abs(samples / rate - clip.seconds) <= max(
+                                2, clip.seconds * 0.08
+                            ):
+                                private = (pcm.getvalue(), rate)
+                    progress(88, "Copying video into MP4")
+                    remux(
+                        sink, target, self.audio, seconds=clip.seconds, private=private
+                    )
+                    _, result = verify_package(target, clip.seconds, progress)
+                except (av.FFmpegError, ValueError, Notice):
+                    target.close()
+                    dest.unlink(missing_ok=True)
+                    sink.spill()
+                except Exception:
+                    target.close()
+                    sink.close()
+                    raise
+                else:
+                    sink.close()
+                    if target.disk:
+                        target.close()
+                    progress(99, "Saving verified video")
+                    result.update(
+                        path=dest if target.disk else target,
+                        requested=clip.seconds,
+                        mbps=received * 8 / max(elapsed, 0.001) / 1e6,
+                    )
+                    return result
+            if sink:
+                sink.close()
             if not received or not raw.exists() or raw.stat().st_size != received:
                 raise Notice(
                     "Incomplete relay response. Try again after closing playback on other devices."

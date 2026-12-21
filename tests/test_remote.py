@@ -184,12 +184,17 @@ def test_login_region():
             validate_region(bad)
 
 
-def test_automatic_after_restart(dashboard, monkeypatch):
+@pytest.mark.parametrize("mode", ["local", "ram"])
+def test_automatic_after_restart(dashboard, monkeypatch, mode):
     import threading
+
     from taposync.autosync import Sync
     from taposync.store import reveal
 
     s, c, login, post, info = dashboard
+    camera = s.cameras()["camera-2"]
+    camera.storage_mode = mode
+    s.save("camera-2", camera)
     selected = c.get("/api/remote").json()
     command = dict(enabled=True, camera=0, selection=selected["selection"])
     assert post("automatic/camera-2", **command).status_code == 401
@@ -204,7 +209,7 @@ def test_automatic_after_restart(dashboard, monkeypatch):
         attempts.append(start)
         if len(attempts) == 1:
             raise ConnectionError("outage")
-        ffmpeg(
+        data = ffmpeg(
             "-f",
             "lavfi",
             "-i",
@@ -221,8 +226,10 @@ def test_automatic_after_restart(dashboard, monkeypatch):
             "aac",
             "-f",
             "mpegts",
-            out,
+            "pipe:1" if mode == "ram" else out,
         )
+        if mode == "ram":
+            return out.write(data)
         return Path(out).stat().st_size
 
     monkeypatch.setattr(TapoCloud, "download_recording", download)

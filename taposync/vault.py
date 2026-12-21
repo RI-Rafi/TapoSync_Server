@@ -57,7 +57,15 @@ def seal(store, source, target):
 
 
 def open_media(store, path):
-    raw = path.read_bytes()
+    return decrypt(store, path.read_bytes())
+
+
+def encrypt(store, data):
+    nonce = os.urandom(12)
+    return ARCHIVE + nonce + AESGCM(media_key(store)).encrypt(nonce, data, ARCHIVE)
+
+
+def decrypt(store, raw):
     if not raw.startswith(ARCHIVE):
         raise InvalidTag()
     n = len(ARCHIVE)
@@ -71,31 +79,45 @@ def serve(store, file, request, video, attachment):
             data = open_media(store, file)
         except InvalidTag:
             raise HTTPException(409, "Recording failed its integrity check.")
-        total = len(data)
-        headers = {"Accept-Ranges": "bytes"}
-        if attachment:
-            headers["Content-Disposition"] = f'attachment; filename="{file.stem}"'
-        status = 200
-        rng = request.headers.get("range")
-        if rng:
-            match = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", rng)
-            if not match or not any(match.groups()):
-                return Response(
-                    status_code=416, headers={"Content-Range": f"bytes */{total}"}
-                )
-            a, b = match.groups()
-            start = int(a) if a else max(0, total - int(b))
-            end = min(total - 1, int(b)) if a and b else total - 1
-            if start > end:
-                return Response(
-                    status_code=416, headers={"Content-Range": f"bytes */{total}"}
-                )
-            headers["Content-Range"] = f"bytes {start}-{end}/{total}"
-            data = data[start : end + 1]
-            status = 206
-        return Response(
-            data,
-            status_code=status,
-            headers=headers,
-            media_type="video/mp4" if video else "image/jpeg",
-        )
+        return serve_bytes(data, file.stem, request, video, attachment)
+
+
+def serve_bytes(data, filename, request, video, attachment):
+    total = len(data)
+    region = byte_range(total, filename, request, attachment)
+    if isinstance(region, Response):
+        return region
+    start, end, status, headers = region
+    if status == 206:
+        data = data[start : end + 1]
+    return Response(
+        data,
+        status_code=status,
+        headers=headers,
+        media_type="video/mp4" if video else "image/jpeg",
+    )
+
+
+def byte_range(total, filename, request, attachment):
+    start, end = 0, total - 1
+    headers = {"Accept-Ranges": "bytes"}
+    if attachment:
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    status = 200
+    rng = request.headers.get("range")
+    if rng:
+        match = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", rng)
+        if not match or not any(match.groups()):
+            return Response(
+                status_code=416, headers={"Content-Range": f"bytes */{total}"}
+            )
+        a, b = match.groups()
+        start = int(a) if a else max(0, total - int(b))
+        end = min(total - 1, int(b)) if a and b else total - 1
+        if start > end:
+            return Response(
+                status_code=416, headers={"Content-Range": f"bytes */{total}"}
+            )
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        status = 206
+    return start, end, status, headers

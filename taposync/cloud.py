@@ -6,6 +6,9 @@ import secrets
 import socket
 import subprocess
 import time
+from contextlib import contextmanager
+from pathlib import PurePosixPath
+from urllib.parse import quote
 
 import httpx
 
@@ -35,6 +38,7 @@ class Remote:
             [
                 str(BASE / "bin" / "rclone.exe"),
                 "rcd",
+                "--rc-serve",
                 "--rc-addr",
                 f"127.0.0.1:{port}",
                 "--config",
@@ -86,6 +90,27 @@ class Remote:
             "stat", fs=self.fs, remote=remote, opt={"filesOnly": True}
         ).get("item")
 
+    def upload_buffer(self, data, row, remote):
+        # A private in-process rclone memory object gives both backends an exact
+        # size and seekable source. In particular, MEGA need not spool stdin.
+        staging = ":memory:taposync"
+        name = secrets.token_hex(16)
+        try:
+            result = self.client.post(
+                "operations/uploadfile",
+                params={"fs": staging, "remote": ""},
+                files={"file": (name, data, "application/octet-stream")},
+            )
+            result.raise_for_status()
+            return self.upload(staging, {**row, "path": name}, remote)
+        finally:
+            try:
+                self.call("deletefile", fs=staging, remote=name)
+            except Exception:
+                # Even if the staging object couldn't be released, closing
+                # this isolated worker releases all its process memory.
+                self.close()
+
     def upload(self, root, row, remote):
         self.call(
             "copyfile",
@@ -97,7 +122,34 @@ class Remote:
         meta = self.stat(remote)
         if not meta or meta["Size"] != row["size"]:
             raise ValueError("Upload size mismatch")
+        if self.provider in ("drive", "mega") and not meta.get("ID"):
+            raise ValueError("Missing provider object ID")
         return meta.get("ID", "")
+
+    def download(self, row, offset=0, end=None):
+        meta = self.stat(row["remote"])
+        if (
+            not meta
+            or not row["identity"]
+            or meta.get("ID") != row["identity"]
+            or meta["Size"] != row["size"]
+        ):
+            raise ValueError("Cloud recording unavailable or changed")
+        path = "/[" + self.fs + "]/" + quote(row["remote"], safe="/")
+        headers = {} if end is None else {"Range": f"bytes={offset}-{end}"}
+        expected = row["size"] if end is None else end - offset + 1
+        with self.client.stream("GET", path, headers=headers) as response:
+            response.raise_for_status()
+            if headers and response.status_code != 206:
+                raise ValueError("Expected a partial download")
+            size = 0
+            for chunk in response.iter_bytes(128 * 1024):
+                size += len(chunk)
+                if size > expected:
+                    raise ValueError("Unexpected cloud size")
+                yield chunk
+            if size != expected:
+                raise ValueError("Incomplete download")
 
     def remove(self, row):
         meta = self.stat(row["remote"])
@@ -109,6 +161,8 @@ class Remote:
             ):
                 raise ValueError("Remote object changed")
             self.call("deletefile", fs=self.fs, remote=row["remote"])
+            if self.stat(row["remote"]) is not None:
+                raise ValueError("Cloud deletion not confirmed")
 
 
 class Cloud:
@@ -125,6 +179,29 @@ class Cloud:
         if self.backend:
             self.backend.close()
             self.backend = None
+
+    @contextmanager
+    def playback(self, row, offset=0, end=None):
+        """Use the original provider even after a routing change."""
+        if (
+            self.path(row) != row["remote"]
+            or ".." in PurePosixPath(row["path"]).parts
+            or "\\" in row["path"]
+            or row["path"].startswith("/")
+        ):
+            raise ValueError("Invalid cloud path")
+        backend = self.backend
+        temporary = backend is None
+        if temporary:
+            credentials = self.s.get("cloud:" + self.provider)
+            if not credentials:
+                raise ValueError("Account disconnected")
+            backend = Remote(self.provider, json.loads(reveal(credentials)))
+        try:
+            yield backend.download(row, offset, end)
+        finally:
+            if temporary:
+                backend.close()
 
     def tick(self):
         s = self.s
@@ -164,52 +241,66 @@ class Cloud:
             "free": self.free,
             "last": s.get("uploaded:" + p, 0),
         }
-        # Prioritize new evidence during recovery, then work through older clips.
+        # Keep only one candidate in Python even after a long outage.
+        eligible = []
+        params = [p, now]
+        for cid, cam in cams.items():
+            if cfg.destination(cid) != p or cam.mode == "off":
+                continue
+            eligible.append("(c.cam=? AND c.start>? AND (c.motion>0 OR c.start>?))")
+            threshold = now - cam.ordinary_seconds() if cam.mode != "motion" else None
+            params.extend((cid, now - cam.days * 86400, threshold))
+        if not eligible:
+            return 5
         queue = s.rows(
-            """SELECT c.*,p.attempt FROM clips c LEFT JOIN copies p ON
-           p.clip=c.id AND p.provider=? WHERE local=1 AND (p.state IS NULL OR
-           (p.state='retry' AND p.retry<=?)) ORDER BY c.start DESC""",
-            (p, now),
+            """SELECT c.*,p.attempt,count(*) OVER () AS waiting FROM clips c LEFT JOIN copies p ON
+           p.clip=c.id AND p.provider=? WHERE (local=1 OR buffered=1) AND (p.state IS NULL OR
+           (p.state='retry' AND p.retry<=?)) AND ("""
+            + " OR ".join(eligible)
+            + ") ORDER BY c.buffered DESC,c.start DESC LIMIT 1",
+            params,
         )
-        queue = [
-            r
-            for r in queue
-            if cfg.destination(r["cam"]) == p and cams[r["cam"]].needs_cloud(r, now)
-        ]
-        self.state["queue"] = len(queue)
+        self.state["queue"] = queue[0]["waiting"] if queue else 0
         needed = queue[0]["size"] if queue else 0
+        can_fit = needed <= (limit.cloud_gb - limit.cloud_reserve) * GB
         if limit.purge and (headroom < needed or now >= self.next_scan):
-            # Keep motion events in Hybrid when capacity forces early pruning.
+            # Oldest day first, then oldest clip. Stop as soon as there is
+            # enough room so a nearly full account never loses an entire day.
             rows = s.rows(
-                """SELECT c.*,p.remote,p.identity FROM clips c JOIN copies p
-                ON p.clip=c.id WHERE p.provider=? AND p.state='ok' AND c.pin=0 ORDER BY start""",
+                """SELECT c.*,p.remote,p.identity,p.size AS remote_size FROM clips c JOIN copies p
+                ON p.clip=c.id WHERE p.provider=? AND p.state='ok' AND c.pin=0
+                ORDER BY c.start,c.id""",
                 (p,),
             )
-
-            def priority(r):
+            for r in rows:
                 cam = cams[r["cam"]]
-                expired = not cam.needs_cloud(r, now) and cam.mode != "off"
-                ordinary = cam.mode == "hybrid" and not r["motion"]
-                return (0 if expired else 1 if ordinary else 2, r["start"])
-
-            candidates = [
-                r
-                for r in rows
-                if cfg.destination(r["cam"]) == p and cams[r["cam"]].mode != "off"
-            ]
-            candidates.sort(key=priority)
-            for r in candidates:
-                if priority(r)[0] != 0 and headroom >= needed:
-                    break
-                if not r["remote"] == self.path(r):
+                if cfg.destination(r["cam"]) != p or cam.mode == "off":
+                    continue
+                expired = not cam.needs_cloud(r, now)
+                if not expired and (
+                    not can_fit
+                    or headroom >= needed
+                    or not queue
+                    or r["start"] >= queue[0]["start"]
+                ):
+                    continue
+                if (
+                    r["remote"] != self.path(r)
+                    or r["size"] != r["remote_size"]
+                    or not r["identity"]
+                    or not r["path"].startswith(r["cam"] + "/")
+                    or ".." in PurePosixPath(r["path"]).parts
+                    or "\\" in r["path"]
+                    or not r["path"].endswith((".mp4", ".mp4.enc"))
+                ):
                     raise ValueError("Unmanaged object")
                 with s.cloud_guard:
                     if (
                         s.settings != cfg
-                        or s.cameras()[r["cam"]] != cams[r["cam"]]
-                        or s.rows("SELECT pin FROM clips WHERE id=?", (r["id"],))[0][
-                            "pin"
-                        ]
+                        or s.cameras()[r["cam"]] != cam
+                        or not s.rows(
+                            "SELECT 1 FROM clips WHERE id=? AND pin=0", (r["id"],)
+                        )
                     ):
                         continue
                     self.backend.remove(r)
@@ -218,11 +309,22 @@ class Cloud:
                         (r["id"], p),
                     )
                 self.free += r["size"]
+                self.refresh = min(self.refresh, now + 5)
+                self.next_scan = 0
                 return 0.2
             self.next_scan = now + 60
         if not queue:
+            s.pool.unavailable.discard(p)
+            with s.guard:
+                for row in s.rows(
+                    """SELECT c.* FROM clips c JOIN copies x ON c.id=x.clip
+                    WHERE x.provider=? AND x.state='ok' AND c.fallback=1 AND c.pin=0 LIMIT 8""",
+                    (p,),
+                ):
+                    self.release_fallback(row, p)
             return 3
         if headroom < needed:
+            s.pool.maintain(failed=p)
             self.state["status"] = "Quota reached"
             return 15
         r = queue[0]
@@ -230,16 +332,47 @@ class Cloud:
             return 1
         remote = self.path(r)
         try:
-            identity = self.backend.upload(s.root(), r, remote)
-            s.run(
-                """INSERT OR REPLACE INTO copies(clip,provider,remote,identity,size,state)
-                VALUES(?,?,?,?,?,'ok')""",
-                (r["id"], p, remote, identity, r["size"]),
-            )
+            with s.guard:
+                item = s.pool.held.get(r["path"])
+            if item:
+                try:
+                    identity = self.backend.upload_buffer(item[1], r, remote)
+                finally:
+                    del item
+            else:
+                identity = self.backend.upload(s.root(), r, remote)
+            if not identity:
+                raise ValueError("Missing cloud identity")
+            # Commit proof of the cloud copy before freeing any fallback.
+            with s.guard, s.mutex, s.db as db:
+                db.execute(
+                    """INSERT OR REPLACE INTO copies(clip,provider,remote,identity,size,state)
+                    VALUES(?,?,?,?,?,'ok')""",
+                    (r["id"], p, remote, identity, r["size"]),
+                )
+                db.execute("UPDATE clips SET buffered=0 WHERE id=?", (r["id"],))
+            with s.guard:
+                s.pool.drop(r["path"])
+                if r["fallback"]:
+                    self.release_fallback(r, p)
             self.free -= r["size"]
             s.set("uploaded:" + p, now)
-            self.state.update(status="Connected", last=now)
+            s.pool.unavailable.discard(p)
+            self.state.update(
+                status="Connected",
+                last=now,
+                queue=r["waiting"] - 1,
+                used=used + r["size"],
+                free=self.free,
+            )
         except Exception:
+            self.refresh = 0
+            s.pool.spill(r["path"])
+            if s.rows(
+                "SELECT 1 FROM copies WHERE clip=? AND provider=? AND state='ok'",
+                (r["id"], p),
+            ):
+                raise
             attempt = (r["attempt"] or 0) + 1
             s.run(
                 """INSERT OR REPLACE INTO copies(clip,provider,remote,size,state,attempt,retry)
@@ -255,6 +388,32 @@ class Cloud:
             )
             raise
         return 0.2
+
+    def release_fallback(self, row, p):
+        s = self.s
+        # Never remove a pre-existing archive copy or a protected clip.
+        if (
+            s.settings.destination(row["cam"]) != p
+            or s.cameras()[row["cam"]].storage_mode != "cloud"
+        ):
+            return
+        current = s.rows(
+            """SELECT local FROM clips WHERE id=? AND pin=0 AND fallback=1
+            AND EXISTS(SELECT 1 FROM copies WHERE clip=? AND provider=? AND state='ok')""",
+            (row["id"], row["id"], p),
+        )
+        if not current:
+            return
+        if current[0]["local"]:
+            path = s.file(row["path"])
+            if path.is_file() and path.stat().st_size != row["size"]:
+                return
+            try:
+                path.unlink(missing_ok=True)
+            except PermissionError:
+                # Windows can keep a local playback handle open. Retry when idle.
+                return
+        s.run("UPDATE clips SET local=0,fallback=0 WHERE id=?", (row["id"],))
 
     def path(self, row):
         return "TapoSync/" + self.s.installation + "/" + row["path"]

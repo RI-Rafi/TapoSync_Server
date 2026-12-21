@@ -74,6 +74,58 @@ const modes = {
   motion: "Motion only",
   off: "Local only",
 };
+const recordingModes = {
+  local: "Local First",
+  ram: "RAM First",
+  cloud: "Cloud First",
+};
+const recordingHelp = {
+  local:
+    "Record to disk from the start and keep the local MP4. Eligible clips also upload to the assigned account.",
+  ram: "Process footage in RAM, then save the finished clip locally. Eligible clips also upload from that file.",
+  cloud:
+    "Upload eligible clips from RAM. Release the video after verification. Keep an SSD fallback during outages or memory pressure.",
+};
+const backupHelp = {
+  hybrid:
+    "Upload recent footage, then retain motion and nearby clips within the retention period.",
+  continuous: "Upload every recording to the camera’s assigned account.",
+  motion: "Upload motion events and nearby clips. Keep other footage locally.",
+  off: "Keep all footage on the recorder. No cloud uploads.",
+};
+function ModePicker({ label, options, help, value, choose }) {
+  const [preview, show] = useState("");
+  return (
+    <div className="mode-picker" role="group" aria-label={label}>
+      <span>{label}</span>
+      <div
+        style={{
+          gridTemplateColumns:
+            Object.keys(options).length === 3
+              ? "repeat(3,1fr)"
+              : "repeat(2,1fr)",
+        }}
+      >
+        {Object.keys(options).map((k) => (
+          <button
+            key={k}
+            type="button"
+            aria-pressed={k === value}
+            aria-description={help[k]}
+            onMouseEnter={() => show(k)}
+            onMouseLeave={() => show("")}
+            onFocus={() => show(k)}
+            onBlur={() => show("")}
+            onClick={() => choose(k)}
+          >
+            {options[k]}
+          </button>
+        ))}
+      </div>
+      <small>{help[preview || value]}</small>
+    </div>
+  );
+}
 const sources = {
   live: "Local RTSP",
   direct: "Remote Tapo",
@@ -108,6 +160,7 @@ const modelDefaults = {
   audio: true,
   days: 3,
   mode: "hybrid",
+  storage_mode: "local",
   recent: 12,
   sensitivity: 50,
   schedule: [
@@ -275,9 +328,10 @@ const note = (
     recordings or enable automatic downloads. Set hourly limits in Bandwidth.
   </div>
 );
-function CameraForm({ camera, close, save }) {
+function CameraForm({ camera, close, save, st }) {
   const [c, put] = useState({ ...camera });
   const f = form(c, put);
+  const dest = st.settings.routes[c.id] ?? st.settings.provider;
   return (
     <Modal name={c.id ? "Camera settings" : "Add camera"} onClose={close}>
       <form
@@ -370,7 +424,35 @@ function CameraForm({ camera, close, save }) {
             })}
         </div>
         {f.toggle("audio", "Record audio")}
-        {f.select("mode", "Cloud mode", modes)}
+        <ModePicker
+          label="Recording storage"
+          options={recordingModes}
+          help={recordingHelp}
+          value={c.storage_mode}
+          choose={(v) => f.set("storage_mode", v)}
+        />
+        {c.storage_mode !== "local" && (
+          <small>
+            Shared buffer · {st.buffer.capacity} MB. Change the limit in
+            Storage. A sudden shutdown can lose footage still in memory.
+          </small>
+        )}
+        <ModePicker
+          label="Cloud mode"
+          options={modes}
+          help={backupHelp}
+          value={c.mode}
+          choose={(v) => f.set("mode", v)}
+        />
+        {c.storage_mode === "cloud" && (
+          <div className="hint">
+            <Cloud />
+            {c.mode === "off" || !st.linked.includes(dest)
+              ? "No active cloud destination. Clips stay on disk until an account and backup mode are enabled."
+              : providers[dest] +
+                " · Verified uploads keep a local thumbnail. Clips outside the upload policy stay local. Cloud cleanup can remove the only video copy."}
+          </div>
+        )}
         {c.mode === "hybrid" && f.text("recent", "Keep all recent hours")}
         {c.source === "live" && (
           <Field name={"Motion sensitivity · " + c.sensitivity}>
@@ -671,6 +753,37 @@ function Card({ c, edit, play, overview }) {
     </section>
   );
 }
+function BufferStatus({ buffer }) {
+  return (
+    <div className="buffer-status">
+      <div className="row">
+        <span className="inline">
+          <Cpu /> RAM buffer
+        </span>
+        <span>
+          {(buffer.used / 1048576).toFixed(1)} / {buffer.capacity} MB
+        </span>
+      </div>
+      <div className="track">
+        <i
+          style={{
+            width:
+              Math.min(100, (buffer.used / 1048576 / buffer.capacity) * 100) +
+              "%",
+          }}
+        />
+      </div>
+      <small>
+        {buffer.battery
+          ? "Low battery · using disk"
+          : buffer.low
+            ? "Low memory · using disk"
+            : buffer.pending + " awaiting upload"}{" "}
+        · {buffer.fallback} on SSD fallback
+      </small>
+    </div>
+  );
+}
 function StorageBar({ cameras, provider, worker, used, limit }) {
   const parts = cameras
     .map((c) => ({
@@ -775,6 +888,9 @@ function Usage({ st, go }) {
           </div>
         );
       })}
+      {st.cameras.some((c) => c.storage_mode !== "local") && (
+        <BufferStatus buffer={st.buffer} />
+      )}
     </section>
   );
 }
@@ -1047,11 +1163,13 @@ function Archive({ st, save, play }) {
           <section key={r.id}>
             <button
               className="preview"
-              disabled={!r.local}
+              aria-label={"Play " + when(r.start)}
               onClick={() => play(r)}
             >
               <img src={"/api/media/" + r.id + "/thumb"} />
-              <span>{r.local ? <Play /> : "Cloud only"}</span>
+              <span>
+                <Play />
+              </span>
             </button>
             <div className="row details">
               <div>
@@ -1059,10 +1177,30 @@ function Archive({ st, save, play }) {
                 <small>
                   {st.cameras.find((c) => c.id === r.cam)?.name} ·{" "}
                   {Math.round(r.seconds)}s {r.motion ? " · Motion" : ""}
-                  {r.backup === "ok"
-                    ? " · " + providers[r.backup_provider]
-                    : ""}
                 </small>
+                <div className="clip-locations">
+                  {!!r.local && (
+                    <span>
+                      <HardDrive />
+                      {r.fallback ? "SSD fallback" : "Local"}
+                    </span>
+                  )}
+                  {!!r.buffered && (
+                    <span>
+                      <Cpu />
+                      RAM · pending
+                    </span>
+                  )}
+                  {r.providers?.split(",").map((p) => (
+                    <span key={p}>
+                      <Cloud />
+                      {providers[p]}
+                    </span>
+                  ))}
+                  {r.backup === "retry" && (
+                    <span className="amber">Upload retry</span>
+                  )}
+                </div>
               </div>
               <button
                 title={r.pin ? "Unprotect" : "Protect from cleanup"}
@@ -1113,6 +1251,8 @@ function Storage({ st, save, cloud, go, edit }) {
     [account, put] = useState({ user: "", password: "" });
   const f = form(cfg, set),
     a = form(account, put);
+  const ram = st.buffer;
+  const selectedRam = Math.max(ram.min, Math.min(ram.max, cfg.buffer_mb));
   const [p, providerTab] = useState(
     st.settings.provider === "none" ? "drive" : st.settings.provider,
   );
@@ -1201,6 +1341,7 @@ function Storage({ st, save, cloud, go, edit }) {
                       ...st.settings,
                       archive: cfg.archive,
                       local_gb: cfg.local_gb,
+                      buffer_mb: selectedRam,
                       reserve: cfg.reserve,
                     },
               );
@@ -1364,7 +1505,7 @@ function Storage({ st, save, cloud, go, edit }) {
                   {limit.toggle(
                     "purge",
                     "Automatic cloud cleanup",
-                    "Permanently remove expired or oldest eligible TapoSync files. Unrelated files are never targeted.",
+                    "Permanently delete expired clips and make room from the oldest day first. Bypasses trash. Protected clips and unrelated files stay untouched.",
                   )}
                 </>
               )}
@@ -1377,6 +1518,35 @@ function Storage({ st, save, cloud, go, edit }) {
           ) : (
             <>
               {f.text("archive", "Recording folder on server")}
+              <div className="ram-control">
+                <div className="row">
+                  <h3>RAM buffer</h3>
+                  <b>{selectedRam} MB</b>
+                </div>
+                <small>
+                  {(ram.available / 1024).toFixed(1)} GB available of{" "}
+                  {(ram.total / 1024).toFixed(1)} GB · {ram.cameras} camera
+                  {ram.cameras === 1 ? "" : "s"}
+                </small>
+                <input
+                  type="range"
+                  aria-label="RAM buffer in MB"
+                  min={ram.min}
+                  max={ram.max}
+                  value={selectedRam}
+                  step={32}
+                  onChange={(e) => f.set("buffer_mb", +e.target.value)}
+                />
+                <div className="row">
+                  <small>{ram.min} MB</small>
+                  <small>{ram.max} MB</small>
+                </div>
+                <small>
+                  Shared by all cameras. Memory is allocated as needed. At 75%
+                  usage, pending uploads move to the SSD. The limit excludes
+                  playback, encoding and upload tools.
+                </small>
+              </div>
               <div className="two">
                 {f.text("local_gb", "Allocation (GB)", "", "number")}
                 {f.text("reserve", "Reserve (GB)", "", "number")}
@@ -1424,7 +1594,7 @@ function Storage({ st, save, cloud, go, edit }) {
                       modes[c.mode] +
                       " · "
                     : ""}
-                  {c.days} days
+                  {recordingModes[c.storage_mode]} · {c.days} days
                   {cloud && c.mode === "hybrid"
                     ? " · " + c.recent + "h continuous"
                     : ""}
@@ -1831,7 +2001,12 @@ function App({ lock }) {
         </div>
       </main>
       {modal && (
-        <CameraForm camera={modal} close={() => edit(null)} save={save} />
+        <CameraForm
+          camera={modal}
+          close={() => edit(null)}
+          save={save}
+          st={st}
+        />
       )}
       {clip?.live && (
         <Modal name={"Live view · " + clip.name} onClose={() => play(null)}>

@@ -883,6 +883,80 @@ h2 + .policy {
 .clips {
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
 }
+.mode-picker {
+  color: #cad3de;
+  font-size: 13px;
+}
+.mode-picker > div {
+  display: grid;
+  gap: 5px;
+  margin: 8px 0;
+}
+.mode-picker button {
+  white-space: normal;
+  padding: 10px 3px;
+  font-size: 12px;
+}
+.mode-picker button[aria-pressed="true"] {
+  border-color: #4fbc99;
+  color: var(--green);
+  background: #19362d;
+}
+.mode-picker small {
+  min-height: 3em;
+  line-height: 1.5;
+}
+.buffer-status {
+  border-top: 1px solid var(--line);
+  margin-top: 18px;
+  padding-top: 16px;
+  font-size: 12px;
+  color: #c5cdd8;
+}
+.buffer-status .track {
+  margin: 10px 0 7px;
+}
+.buffer-status .track i {
+  background: #ae98fc;
+}
+.ram-control {
+  padding: 16px;
+  background: #11161d;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.ram-control b {
+  color: var(--green);
+}
+.ram-control input {
+  padding: 0;
+  cursor: pointer;
+  margin: 16px 0 0;
+}
+.ram-control > small:last-child {
+  line-height: 1.55;
+  margin-top: 12px;
+}
+.clip-locations {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.clip-locations span {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  border-radius: 5px;
+  background: #202937;
+  color: #bfd6f6;
+  padding: 4px 6px;
+  font-size: 10px;
+}
+.clip-locations svg {
+  width: 13px;
+  height: 13px;
+}
 .preview {
   width: 100%;
   display: block;

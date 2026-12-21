@@ -18,6 +18,7 @@ SCHEDULE = [850] * 6 + [200] * 3 + [150] * 8 + [100] * 6 + [500]
 class Camera(BaseModel):
     name: str = Field(min_length=1, max_length=48)
     color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    storage_mode: Literal["local", "ram", "cloud"] = "local"
     model: str = Field(default="C225", max_length=24)
     source: Literal["live", "folder", "direct"] = "live"
     enabled: bool = False
@@ -50,14 +51,18 @@ class Camera(BaseModel):
             t.tm_hour
         ]
 
+    def ordinary_seconds(self):
+        if self.mode == "continuous":
+            return self.days * DAY
+        return self.recent * 3600 if self.mode == "hybrid" else 0
+
     def needs_cloud(self, clip, now):
         if self.mode == "off":
             return False
         age = now - clip["start"]
         return age < self.days * DAY and (
-            self.mode == "continuous"
-            or bool(clip["motion"])
-            or (self.mode == "hybrid" and age < self.recent * 3600)
+            bool(clip["motion"])
+            or (self.mode != "motion" and age < self.ordinary_seconds())
         )
 
 
@@ -98,6 +103,7 @@ class Settings(BaseModel):
         )
 
     archive: str
+    buffer_mb: int = Field(default=256, ge=32, le=4096)
     local_gb: float = Field(default=55, ge=1, le=100000)
     reserve: float = Field(default=3, ge=0.1, le=10000)
     provider: Literal["drive", "mega", "none"] = "none"
@@ -150,6 +156,12 @@ class Store:
             CREATE TABLE IF NOT EXISTS sd_saved(cam TEXT,start INTEGER,PRIMARY KEY(cam,start));
             CREATE TABLE IF NOT EXISTS imported(cam TEXT,source TEXT,PRIMARY KEY(cam,source));
             """)
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(clips)")}
+            for name in ("buffered", "fallback"):
+                if name not in columns:
+                    db.execute(
+                        f"ALTER TABLE clips ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"
+                    )
         if not self.get("installation"):
             self.set("installation", uuid.uuid4().hex)
             self.set(
@@ -163,6 +175,9 @@ class Store:
             self.claim(Path(self.settings.archive))
         self.installation = self.get("installation")
         self.settings = Settings.model_validate_json(self.get("settings"))
+        from .buffer import Pool
+
+        self.pool = Pool(self)
 
     def rows(self, sql, params=()):
         with self.mutex:
@@ -180,6 +195,8 @@ class Store:
         self.run("INSERT OR REPLACE INTO config VALUES(?,?)", (key, val))
         if key == "settings":
             self.settings = Settings.model_validate_json(val)
+            if hasattr(self, "pool"):
+                self.pool.resize()
 
     def save(self, cid, cfg, auth=None):
         self.run(
