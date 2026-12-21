@@ -132,6 +132,7 @@ class Store:
         self.home.mkdir(parents=True, exist_ok=True)
         self.guard = threading.RLock()
         self.cloud_guard = threading.RLock()
+        self.recovery_guard = threading.RLock()
         self.mutex = threading.RLock()
         self.db = sqlite3.connect(
             self.home / "catalog.sqlite", check_same_thread=False, timeout=20
@@ -154,10 +155,13 @@ class Store:
               PRIMARY KEY(clip,provider));
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,ts INTEGER,cam TEXT,kind TEXT,msg TEXT);
             CREATE TABLE IF NOT EXISTS sd_saved(cam TEXT,start INTEGER,PRIMARY KEY(cam,start));
+            CREATE TABLE IF NOT EXISTS sd_gaps(
+              cam TEXT,start INTEGER,end INTEGER,retry INTEGER DEFAULT 0,
+              PRIMARY KEY(cam,start),CHECK(end>start));
             CREATE TABLE IF NOT EXISTS imported(cam TEXT,source TEXT,PRIMARY KEY(cam,source));
             """)
             columns = {r["name"] for r in db.execute("PRAGMA table_info(clips)")}
-            for name in ("buffered", "fallback"):
+            for name in ("buffered", "fallback", "recovered"):
                 if name not in columns:
                     db.execute(
                         f"ALTER TABLE clips ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"
@@ -264,7 +268,7 @@ class Store:
         ]["n"]
         return used, self.free_space()
 
-    def cleanup(self, now=None, incoming=0):
+    def cleanup(self, now=None, incoming=0, *, recovery_start=None):
         now = now or time.time()
         cams = self.cameras()
         with self.guard:
@@ -299,6 +303,8 @@ class Store:
                 removed += 1
 
             for row in rows:
+                if recovery_start is not None and row["start"] >= recovery_start:
+                    break
                 cam = cams[row["cam"]]
                 if used <= target and row["start"] + cam.days * DAY > now:
                     continue
@@ -313,7 +319,7 @@ class Store:
             # Prefer continuing capture over losing all future footage in a long WAN outage.
             lost = 0
             for row in pending:
-                if used <= target:
+                if used <= target or recovery_start is not None:
                     break
                 discard(row)
                 lost += 1

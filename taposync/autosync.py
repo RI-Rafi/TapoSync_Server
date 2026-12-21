@@ -87,8 +87,9 @@ class Sync:
         if self.stop.is_set() or not self.limit():
             raise Paused()
 
-    def restore(self):
-        blob = self.s.get("auto:" + self.cid)
+    def restore(self, blob=None):
+        if blob is None:
+            blob = self.s.get("auto:" + self.cid)
         if not blob:
             raise Paused()
         try:
@@ -196,7 +197,10 @@ class Sync:
                 if self.seen(clip.start):
                     return
                 latest = check_target(self.s, self.cid, clip, model, automatic=True)
-                if root != self.s.root() or cfg.worker_config() != latest.worker_config():
+                if (
+                    root != self.s.root()
+                    or cfg.worker_config() != latest.worker_config()
+                ):
                     raise Paused()
                 if not self.s.cleanup(incoming=result["size"] + 1024**2):
                     raise Notice("Archive full.")
@@ -303,7 +307,8 @@ def recover_sd(store):
         marker = store.get(key)
         if not marker:
             continue
-        start, seconds = json.loads(marker)
+        start, seconds, *extra = json.loads(marker)
+        recovered = extra[0] if extra else 0
         base = key_for(cid, start)
         if not store.rows("SELECT 1 FROM clips WHERE cam=? AND start=?", (cid, start)):
             for ext in (".mp4", ".mp4.enc"):
@@ -318,10 +323,26 @@ def recover_sd(store):
                     )
                     continue
                 store.run(
-                    "INSERT OR IGNORE INTO clips(cam,start,seconds,path,size,motion) VALUES(?,?,?,?,?,1)",
-                    (cid, start, seconds, base + ext, video.stat().st_size),
+                    "INSERT OR IGNORE INTO clips(cam,start,seconds,path,size,motion,recovered) VALUES(?,?,?,?,?,?,?)",
+                    (
+                        cid,
+                        start,
+                        seconds,
+                        base + ext,
+                        video.stat().st_size,
+                        2 if recovered else 1,
+                        recovered,
+                    ),
                 )
-                store.run("INSERT OR IGNORE INTO sd_saved VALUES(?,?)", (cid, start))
+                if recovered:
+                    from .gaps import subtract
+
+                    with store.mutex, store.db as db:
+                        subtract(db, cid, start, start + recovered)
+                else:
+                    store.run(
+                        "INSERT OR IGNORE INTO sd_saved VALUES(?,?)", (cid, start)
+                    )
                 store.log("recovery", "Recovered the last verified SD download.", cid)
         for ext in (
             ".writing",

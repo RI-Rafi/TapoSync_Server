@@ -63,7 +63,12 @@ def analyse(path, thumb, sensitivity, delayed=False, event=False):
     ) as media:
         video = media.streams.video[0]
         video.codec_context.thread_count = 2
-        length = (media.duration or 0) / av.time_base
+        # AAC padding can extend a file past the last frame of video.
+        length = (
+            float(video.duration * video.time_base)
+            if video.duration and video.time_base
+            else (media.duration or 0) / av.time_base
+        )
         next_frame = -1
         preview = None
         origin = None
@@ -207,10 +212,10 @@ def remux(raw, target, audio, *, seconds=None, private=None):
     target.seek(0)
 
 
-def finish(store, cid, path, start, cfg, event=False):
+def finish(store, cid, path, start, cfg, event=False, *, recovered=0):
     if isinstance(path, Scratch):
         try:
-            return finish_buffer(store, cid, path, start, cfg, event)
+            return finish_buffer(store, cid, path, start, cfg, event, recovered)
         except Exception:
             if path.path.suffix == ".nut" and not path.stream.closed:
                 path.spill()
@@ -219,17 +224,17 @@ def finish(store, cid, path, start, cfg, event=False):
             raise
         finally:
             path.close()
-    return finish_disk(store, cid, path, start, cfg, event)
+    return finish_disk(store, cid, path, start, cfg, event, recovered)
 
 
-def finish_buffer(store, cid, raw, start, cfg, event):
+def finish_buffer(store, cid, raw, start, cfg, event, recovered):
     encrypted = bool(store.get("encrypt"))
     rel = key_for(cid, start) + (".mp4.enc" if encrypted else ".mp4")
     out = store.file(rel)
     out.parent.mkdir(exist_ok=True, parents=True)
     thumb = thumbnail(out)
     # Remote Tapo already produced and fully decoded a verified MP4.
-    if raw.path.suffix == ".mp4" and cfg.source == "direct":
+    if raw.path.suffix == ".mp4" and (cfg.source == "direct" or recovered):
         target = raw
     else:
         target = Scratch(store.pool, out.with_suffix(".mux"))
@@ -240,7 +245,7 @@ def finish_buffer(store, cid, raw, start, cfg, event):
             target.path.unlink(missing_ok=True)
             raw.spill()
             raw.close()
-            return finish_disk(store, cid, raw.path, start, cfg, event)
+            return finish_disk(store, cid, raw.path, start, cfg, event, recovered)
     try:
         target.seek(0)
         jpeg = io.BytesIO()
@@ -271,7 +276,9 @@ def finish_buffer(store, cid, raw, start, cfg, event):
             target.close()
             if encrypted:
                 data = encrypt(store, data)
-        publish(store, cid, cfg, rel, out, start, length, motion, event, data)
+        publish(
+            store, cid, cfg, rel, out, start, length, motion, event, data, recovered
+        )
     finally:
         target.close()
     if raw.disk:
@@ -279,7 +286,7 @@ def finish_buffer(store, cid, raw, start, cfg, event):
         raw.path.unlink(missing_ok=True)
 
 
-def finish_disk(store, cid, path, start, cfg, event=False):
+def finish_disk(store, cid, path, start, cfg, event=False, recovered=0):
     encrypted = bool(store.get("encrypt"))
     rel = key_for(cid, start) + (".mp4.enc" if encrypted else ".mp4")
     out = store.file(rel)
@@ -348,11 +355,16 @@ def finish_disk(store, cid, path, start, cfg, event=False):
         if encrypted:
             tmp.unlink(missing_ok=True)
             preview.unlink(missing_ok=True)
-    publish(store, cid, cfg, rel, out, start, length, motion, event)
+    publish(
+        store, cid, cfg, rel, out, start, length, motion, event, recovered=recovered
+    )
     path.unlink(missing_ok=True)
 
 
-def publish(store, cid, cfg, rel, out, start, length, motion, event, data=None):
+def publish(
+    store, cid, cfg, rel, out, start, length, motion, event, data=None, recovered=0
+):
+    live_segment = cfg.source == "live" and not event and not recovered
     # Conservatively treat footage around a camera disconnect as an event.
     if not event and store.rows(
         "SELECT id FROM events WHERE kind IN ('warning','recovery') AND cam=? AND ts BETWEEN ? AND ? LIMIT 1",
@@ -377,28 +389,34 @@ def publish(store, cid, cfg, rel, out, start, length, motion, event, data=None):
                 atomic_write(out, data)
         size = len(data) if data is not None else out.stat().st_size
         db.execute(
-            """INSERT INTO clips(cam,start,seconds,path,size,motion,local,buffered,fallback)
-            VALUES(?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO clips(cam,start,seconds,path,size,motion,local,buffered,fallback,recovered)
+            VALUES(?,?,?,?,?,?,?,?,?,?)""",
             (
                 cid,
                 start,
-                length,
+                recovered or length,
                 rel,
                 size,
-                int(motion or event),
+                2 if recovered else int(motion or event),
                 int(not buffered),
                 int(buffered),
                 int(fallback),
+                recovered,
             ),
         )
-        if motion or event:
+        if cfg.source == "live" and store.get("gap:" + cid):
+            from .gaps import record
+
+            record(db, cid, start, recovered or length, live_segment)
+        # Recovered video is eligible for upload without promoting neighbours.
+        if not recovered and (motion or event):
             # Keep both sides of the event, also when finalization is out of order.
             db.execute(
                 """UPDATE clips SET motion=2 WHERE cam=? AND motion=0
                AND start+seconds>=? AND start<=?""",
                 (cid, start - 2, start + length + 2),
             )
-        elif store.rows(
+        elif not recovered and store.rows(
             """SELECT id FROM clips WHERE cam=? AND motion=1
              AND start+seconds>=? AND start<=? LIMIT 1""",
             (cid, start - 2, start + length + 2),

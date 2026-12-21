@@ -165,6 +165,17 @@ def build(engine: Engine, lan_host=""):
                     "limit": cam.speed(now),
                 }
             )
+            if cam.source == "live" and s.get("gap:" + cid):
+                pending = s.rows(
+                    "SELECT count(*) AS count,coalesce(sum(end-start),0) AS seconds,min(start) AS oldest FROM sd_gaps WHERE cam=?",
+                    (cid,),
+                )[0]
+                cameras[-1]["recovery"] = {
+                    **engine.gap_state.get(
+                        cid, {"status": "Monitoring live recording"}
+                    ),
+                    **pending,
+                }
         return {
             "now": now,
             "started": engine.started,
@@ -239,8 +250,22 @@ def build(engine: Engine, lan_host=""):
             raise HTTPException(
                 400, "Re-enter camera credentials for a changed address."
             )
-        with s.cloud_guard:
+        with s.recovery_guard, s.cloud_guard:
             s.save(cid, Camera.model_validate(data.model_dump()), auth)
+            if cid in cameras and s.get("gap:" + cid):
+                from .gaps import forget
+
+                old = cameras[cid]
+                with s.mutex, s.db as db:
+                    if (
+                        data.source != "live"
+                        or old.host != data.host
+                        or old.model != data.model
+                    ):
+                        forget(db, cid)
+                        engine.gap_state.pop(cid, None)
+                    elif not data.enabled or not old.enabled:
+                        db.execute("DELETE FROM config WHERE k=?", ("gapedge:" + cid,))
             s.pool.resize()
             if data.source != "direct" or (
                 cid in cameras and cameras[cid].model != data.model
@@ -437,6 +462,8 @@ def build(engine: Engine, lan_host=""):
             )
         if kind == "motion":
             cond.append("motion>0")
+        if kind == "recovered":
+            cond.append("recovered>0")
         if kind == "pin":
             cond.append("pin=1")
         if before:

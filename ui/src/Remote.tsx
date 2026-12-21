@@ -19,7 +19,11 @@ const dateLabel = (day: string) =>
 const model = (d) =>
   d.model.toUpperCase().match(/C\d{3}/)?.[0] || d.model.toUpperCase();
 
-export default function Remote({ api, save, st, play, go, refresh }) {
+export default function Remote({ api, save, st, play, go, refresh, select }) {
+  function bandwidth(id) {
+    select(id);
+    go(3);
+  }
   const [v, set] = useState<any>(null),
     [busy, wait] = useState(""),
     [error, fail] = useState("");
@@ -93,6 +97,27 @@ export default function Remote({ api, save, st, play, go, refresh }) {
   const off = v?.step === "off",
     auth = ["login", "mfa"].includes(v?.step);
   const selected = v?.devices?.[v.camera];
+  const localCameras = st.cameras.filter(
+    (c) => c.source === "live" && model(c) === "C225",
+  );
+  const recovery = (cam, on) =>
+    save(
+      "remote/automatic/" + cam.id,
+      {
+        enabled: on,
+        gapRecovery: true,
+        selection: v?.selection,
+        camera: v?.camera,
+      },
+      refresh,
+      on
+        ? "Pair " +
+            (selected?.alias || selected?.model) +
+            " with " +
+            cam.name +
+            "? Confirm they are the same physical camera. TapoSync will save a Windows-protected session and read only missing intervals after live recording resumes."
+        : "Stop gap recovery and forget its saved session and pending gaps? Live recording and saved footage will continue unchanged.",
+    );
   const options = st.cameras.filter(
     (c) => c.source === "direct" && selected && model(c) === model(selected),
   );
@@ -137,6 +162,92 @@ export default function Remote({ api, save, st, play, go, refresh }) {
   const transfer = progress || v?.progress;
   return (
     <div className="remote">
+      {localCameras.map((c) => {
+        const g = c.recovery;
+        const matching = selected && model(selected) === "C225";
+        const provider = st.settings.routes[c.id] ?? st.settings.provider;
+        return (
+          <section className="panel" key={"gap" + c.id}>
+            <div className="row">
+              <h2 className="inline">
+                <HardDriveDownload />
+                {c.name} · SD gap recovery
+              </h2>
+              <span className={"pill " + (g && c.enabled ? "green" : "")}>
+                {!g ? "Not paired" : c.enabled ? "Enabled" : "Paused"}
+              </span>
+            </div>
+            <p>
+              Live RTSP stays active. After a connection loss, TapoSync checks
+              the SD card for missing footage and saves only the uncovered
+              intervals. Enable continuous SD recording in Tapo for full
+              coverage.
+            </p>
+            {g && (
+              <>
+                <div className="row">
+                  <strong>{!c.enabled ? "Recording paused" : g.status}</strong>
+                  <span>
+                    {g.count
+                      ? g.count + " pending · " + g.seconds + "s missing"
+                      : "No pending gaps"}
+                  </span>
+                </div>
+                {g.oldest && (
+                  <small>
+                    Oldest gap · {new Date(g.oldest * 1000).toLocaleString()}
+                  </small>
+                )}
+                {g.percent != null && (
+                  <progress
+                    max="100"
+                    value={g.percent}
+                    aria-label="SD recovery progress"
+                  />
+                )}
+                <small>
+                  {provider === "none" || c.mode === "off"
+                    ? "Local only"
+                    : (provider === "drive" ? "Google Drive" : "MEGA") +
+                      (st.linked.includes(provider)
+                        ? " · assigned backup"
+                        : " · account not linked")}{" "}
+                  · {c.days} day retention · {c.limit} kbps recovery limit
+                </small>
+              </>
+            )}
+            {!c.enabled ? (
+              <small>Enable local RTSP recording under Cameras first.</small>
+            ) : matching ? (
+              <div className="hint">
+                <ShieldCheck />
+                <span>
+                  Selected Tapo camera · {selected.alias || selected.model}
+                </span>
+                <button disabled={locked} onClick={() => recovery(c, true)}>
+                  {g ? "Renew recovery access" : "Enable gap recovery"}
+                </button>
+              </div>
+            ) : (
+              <small>
+                {g
+                  ? "To renew access, select the same C225 below."
+                  : "Connect to Tapo below and select the matching C225. Keep the recording source set to Local RTSP."}
+              </small>
+            )}
+            {g && (
+              <div className="row">
+                <button className="ghost" onClick={() => bandwidth(c.id)}>
+                  Bandwidth
+                </button>
+                <button disabled={locked} onClick={() => recovery(c, false)}>
+                  Stop and forget recovery
+                </button>
+              </div>
+            )}
+          </section>
+        );
+      })}
       {st.cameras
         .filter((c) => c.automatic)
         .map((c) => (
@@ -153,7 +264,7 @@ export default function Remote({ api, save, st, play, go, refresh }) {
                 {c.percent ? " · " + c.percent + "%" : ""} · {c.queue || 0}{" "}
                 queued
               </span>
-              <button onClick={() => go(3)}>
+              <button onClick={() => bandwidth(c.id)}>
                 {c.speed || 0} / {c.limit} kbps · Bandwidth
               </button>
             </div>
@@ -334,208 +445,212 @@ export default function Remote({ api, save, st, play, go, refresh }) {
           )}
         </section>
       )}
-      {selected && (
-        <section className="panel">
-          <h2>SD card · {selected.model}</h2>
-          {destination && !destination.automatic && (
-            <label>
-              Automatic download range
-              <select
-                value={range}
-                disabled={locked}
-                onChange={(e) => setRange(e.target.value)}
-              >
-                <option value="today">Today onward</option>
-                <option value="retention">Full retention window</option>
-              </select>
-              <small>
-                {range === "today"
-                  ? "Includes completed clips since midnight in camera time and new recordings on following days. The start date stays fixed after restarts."
-                  : "Includes earlier eligible recordings and all new clips, newest first."}{" "}
-                Manual downloads are unaffected.
-              </small>
-            </label>
-          )}
-          {destination && (
-            <div className="hint">
-              <ShieldCheck />
-              <span>
-                {destination.name} · Fetch completed clips using the hourly
-                schedule, including after an outage. Zero kbps pauses transfers.
-              </span>
-              <button
-                disabled={locked}
-                onClick={() => automatic(destination, true)}
-              >
-                {destination.automatic
-                  ? "Renew access"
-                  : "Enable automatic downloads"}
-              </button>
-            </div>
-          )}
-          {v.dates.length === 0 ? (
-            <p>
-              No recent dates returned. Check the camera’s power, SD card and
-              recording schedule.
-            </p>
-          ) : (
-            <>
-              <div className="two">
-                <label>
-                  Camera date · {v.zone}
-                  <select
-                    value={v.day || ""}
-                    disabled={locked}
-                    onChange={(e) => run("day", { day: e.target.value })}
-                  >
-                    <option value="" disabled>
-                      Select a date
-                    </option>
-                    {v.dates.map((d) => (
-                      <option key={d} value={d}>
-                        {dateLabel(d)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Save to
-                  <select
-                    disabled={locked || !options.length}
-                    value={destination?.id || ""}
-                    onChange={(e) => target(e.target.value)}
-                  >
-                    <option value="" disabled>
-                      Choose an archive camera
-                    </option>
-                    {options.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} · {c.model}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+      {selected &&
+        (model(selected) !== "C225" ||
+          !localCameras.length ||
+          options.length > 0) && (
+          <section className="panel">
+            <h2>SD card · {selected.model}</h2>
+            {destination && !destination.automatic && (
+              <label>
+                Automatic download range
+                <select
+                  value={range}
+                  disabled={locked}
+                  onChange={(e) => setRange(e.target.value)}
+                >
+                  <option value="today">Today onward</option>
+                  <option value="retention">Full retention window</option>
+                </select>
+                <small>
+                  {range === "today"
+                    ? "Includes completed clips since midnight in camera time and new recordings on following days. The start date stays fixed after restarts."
+                    : "Includes earlier eligible recordings and all new clips, newest first."}{" "}
+                  Manual downloads are unaffected.
+                </small>
+              </label>
+            )}
+            {destination && (
+              <div className="hint">
+                <ShieldCheck />
+                <span>
+                  {destination.name} · Fetch completed clips using the hourly
+                  schedule, including after an outage. Zero kbps pauses
+                  transfers.
+                </span>
+                <button
+                  disabled={locked}
+                  onClick={() => automatic(destination, true)}
+                >
+                  {destination.automatic
+                    ? "Renew access"
+                    : "Enable automatic downloads"}
+                </button>
               </div>
-              {!options.length ? (
-                <div className="hint">
-                  <AlertTriangle />
-                  Add a camera with the matching model and Remote Tapo source.
-                  Keep existing live cameras unchanged.
-                  <button onClick={() => go(1)}>Cameras</button>
-                </div>
-              ) : (
-                destination && (
-                  <small>
-                    {destination.days} day retention · Audio{" "}
-                    {destination.audio ? "on" : "off"} ·{" "}
-                    {destination.mode === "off" || route === "none"
-                      ? "Local only"
-                      : "Eligible for " +
-                        (route === "drive" ? "Google Drive" : "MEGA") +
-                        " backup"}
-                  </small>
-                )
-              )}
-              {busy === "day" && <small>Reading recordings…</small>}
-              {v.clips && (
-                <>
-                  <div className="row">
-                    <strong>{v.clips.length} recordings</strong>
-                    <button
-                      className="ghost"
+            )}
+            {v.dates.length === 0 ? (
+              <p>
+                No recent dates returned. Check the camera’s power, SD card and
+                recording schedule.
+              </p>
+            ) : (
+              <>
+                <div className="two">
+                  <label>
+                    Camera date · {v.zone}
+                    <select
+                      value={v.day || ""}
                       disabled={locked}
-                      onClick={() => run("day", { day: v.day })}
+                      onChange={(e) => run("day", { day: e.target.value })}
                     >
-                      <RefreshCw />
-                      Refresh
-                    </button>
+                      <option value="" disabled>
+                        Select a date
+                      </option>
+                      {v.dates.map((d) => (
+                        <option key={d} value={d}>
+                          {dateLabel(d)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Save to
+                    <select
+                      disabled={locked || !options.length}
+                      value={destination?.id || ""}
+                      onChange={(e) => target(e.target.value)}
+                    >
+                      <option value="" disabled>
+                        Choose an archive camera
+                      </option>
+                      {options.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} · {c.model}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                {!options.length ? (
+                  <div className="hint">
+                    <AlertTriangle />
+                    Add a camera with the matching model and Remote Tapo source.
+                    Keep existing live cameras unchanged.
+                    <button onClick={() => go(1)}>Cameras</button>
                   </div>
-                  <div className="remoteList">
-                    {v.clips.map((c, i) => (
+                ) : (
+                  destination && (
+                    <small>
+                      {destination.days} day retention · Audio{" "}
+                      {destination.audio ? "on" : "off"} ·{" "}
+                      {destination.mode === "off" || route === "none"
+                        ? "Local only"
+                        : "Eligible for " +
+                          (route === "drive" ? "Google Drive" : "MEGA") +
+                          " backup"}
+                    </small>
+                  )
+                )}
+                {busy === "day" && <small>Reading recordings…</small>}
+                {v.clips && (
+                  <>
+                    <div className="row">
+                      <strong>{v.clips.length} recordings</strong>
                       <button
-                        key={i}
-                        disabled={locked || !!reason(c)}
-                        aria-pressed={index === i}
-                        className={index === i ? "chosen" : ""}
-                        onClick={() => choose(i)}
+                        className="ghost"
+                        disabled={locked}
+                        onClick={() => run("day", { day: v.day })}
                       >
-                        <span>{c.time}</span>
-                        <span>
-                          {Math.floor(c.duration / 60)}m {c.duration % 60}s
-                        </span>
-                        <span>
-                          {reason(c) || (index === i ? "Selected" : "Select")}
-                        </span>
+                        <RefreshCw />
+                        Refresh
                       </button>
-                    ))}
-                  </div>
-                  {busy === "download" || transfer ? (
-                    <div role="status">
-                      <progress value={transfer?.percent || 1} max="100" />
-                      <div className="row">
+                    </div>
+                    <div className="remoteList">
+                      {v.clips.map((c, i) => (
+                        <button
+                          key={i}
+                          disabled={locked || !!reason(c)}
+                          aria-pressed={index === i}
+                          className={index === i ? "chosen" : ""}
+                          onClick={() => choose(i)}
+                        >
+                          <span>{c.time}</span>
+                          <span>
+                            {Math.floor(c.duration / 60)}m {c.duration % 60}s
+                          </span>
+                          <span>
+                            {reason(c) || (index === i ? "Selected" : "Select")}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                    {busy === "download" || transfer ? (
+                      <div role="status">
+                        <progress value={transfer?.percent || 1} max="100" />
+                        <div className="row">
+                          <small>
+                            {transfer?.text || "Requesting playback…"}
+                          </small>
+                          <button
+                            disabled={transfer?.percent >= 99}
+                            onClick={() =>
+                              api("remote/cancel", {}).catch((e) =>
+                                fail(e.message),
+                              )
+                            }
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
                         <small>
-                          {transfer?.text || "Requesting playback…"}
+                          One completed clip up to five minutes. Manual
+                          transfers use the available speed. The original
+                          remains on the camera.
                         </small>
                         <button
-                          disabled={transfer?.percent >= 99}
+                          className="primary"
+                          disabled={
+                            locked || !destination || !clip || !!reason(clip)
+                          }
                           onClick={() =>
-                            api("remote/cancel", {}).catch((e) =>
-                              fail(e.message),
-                            )
+                            run("download", {
+                              destination: destination.id,
+                              index,
+                              batch: v.batch,
+                            })
                           }
                         >
-                          Cancel
+                          <HardDriveDownload />
+                          Download to Recordings
+                        </button>
+                      </>
+                    )}
+                    {v.saved && (
+                      <div className="hint" role="status">
+                        <CheckCircle2 />
+                        <span>
+                          Last import · {v.saved.seconds}s ·{" "}
+                          {v.saved.resolution} · {v.saved.mbps} Mbps
+                          <br />
+                          {v.saved.audio
+                            ? "Audio verified"
+                            : "Audio disabled, missing or incomplete"}
+                        </span>
+                        <button onClick={() => play(v.saved)}>
+                          <Play />
+                          Play
                         </button>
                       </div>
-                    </div>
-                  ) : (
-                    <>
-                      <small>
-                        One completed clip up to five minutes. Manual transfers
-                        use the available speed. The original remains on the
-                        camera.
-                      </small>
-                      <button
-                        className="primary"
-                        disabled={
-                          locked || !destination || !clip || !!reason(clip)
-                        }
-                        onClick={() =>
-                          run("download", {
-                            destination: destination.id,
-                            index,
-                            batch: v.batch,
-                          })
-                        }
-                      >
-                        <HardDriveDownload />
-                        Download to Recordings
-                      </button>
-                    </>
-                  )}
-                  {v.saved && (
-                    <div className="hint" role="status">
-                      <CheckCircle2 />
-                      <span>
-                        Last import · {v.saved.seconds}s · {v.saved.resolution}{" "}
-                        · {v.saved.mbps} Mbps
-                        <br />
-                        {v.saved.audio
-                          ? "Audio verified"
-                          : "Audio disabled, missing or incomplete"}
-                      </span>
-                      <button onClick={() => play(v.saved)}>
-                        <Play />
-                        Play
-                      </button>
-                    </div>
-                  )}
-                </>
-              )}
-            </>
-          )}
-        </section>
-      )}
+                    )}
+                  </>
+                )}
+              </>
+            )}
+          </section>
+        )}
     </div>
   );
 }

@@ -48,6 +48,8 @@
 !/tools/prepare_remote.py
 !/taposync/relay.py
 !/taposync/autosync.py
+!/taposync/gaps.py
+!/tests/test_gaps.py
 !/tests/test_automatic.py
 !/tests/test_installer.py
 !/taposync/remote.py

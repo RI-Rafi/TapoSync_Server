@@ -414,6 +414,13 @@ function CameraForm({ camera, close, save, st }) {
             "enabled",
             c.source === "live" ? "Enable recording" : "Watch for new exports",
           )}
+        {c.source === "live" && /C225/i.test(c.model) && (
+          <small>
+            SD gap recovery · {c.recovery ? "Paired" : "Set up in Remote Tapo"}.
+            Keep Local RTSP as the recording source. Changing the camera address
+            or model removes the pairing.
+          </small>
+        )}
         <div className="two">
           {f.text("days", "Retention target (days)")}
           {c.source === "live" &&
@@ -672,8 +679,9 @@ function Graph({ camera, save, compact = false }) {
             <CircleHelp />
             Each point sets a maximum for one hour on the recorder clock. Daily
             settings apply every day until a separate weekend schedule is saved.
-            Zero pauses reads. Limits apply to automatic SD downloads and
-            watched folders. Manual transfers and live streams are unaffected.
+            Zero pauses reads. Limits apply to automatic SD downloads, gap
+            recovery and watched folders. Manual transfers and live streams are
+            unaffected.
           </div>
         </>
       )}
@@ -735,6 +743,8 @@ function Card({ c, edit, play, overview }) {
               <FolderOpen />
             )}
             {sources[c.source]}
+            {c.recovery?.count > 0 &&
+              " · " + c.recovery.seconds + "s pending recovery"}
           </div>
         </div>
       </div>
@@ -1148,6 +1158,7 @@ function Archive({ st, save, play }) {
         >
           <option value="">All recordings</option>
           <option value="motion">Motion events</option>
+          <option value="recovered">Recovered from SD</option>
           <option value="pin">Protected</option>
         </select>
       </div>
@@ -1176,7 +1187,12 @@ function Archive({ st, save, play }) {
                 <h3>{when(r.start)}</h3>
                 <small>
                   {st.cameras.find((c) => c.id === r.cam)?.name} ·{" "}
-                  {Math.round(r.seconds)}s {r.motion ? " · Motion" : ""}
+                  {Math.round(r.seconds)}s{" "}
+                  {r.recovered
+                    ? " · Recovered from SD"
+                    : r.motion
+                      ? " · Motion"
+                      : ""}
                 </small>
                 <div className="clip-locations">
                   {!!r.local && (
@@ -1838,7 +1854,7 @@ function App({ lock }) {
                     "Recent connectivity, recording and storage events.",
                     "Recorder health and storage.",
                     "Manage sign-in, trusted browsers and recording privacy.",
-                    "Browse a camera’s SD card and import one recording at a time.",
+                    "Manage SD gap recovery, automatic downloads and manual imports.",
                   ][page]
                 }
               </p>
@@ -1885,9 +1901,11 @@ function App({ lock }) {
                   <small className="caption">
                     {c.source === "folder"
                       ? "Export folder · " + c.status
-                      : c.automatic
-                        ? "Remote Tapo · " + c.status
-                        : "Enable automatic downloads or an export folder first"}
+                      : c.recovery
+                        ? "SD gap recovery · " + c.recovery.status
+                        : c.automatic
+                          ? "Remote Tapo · " + c.status
+                          : "Enable automatic downloads or an export folder first"}
                   </small>
                 </section>
                 <Usage st={st} go={go} />
@@ -1994,6 +2012,7 @@ function App({ lock }) {
               st={st}
               play={play}
               go={go}
+              select={select}
               refresh={refresh}
             />
           )}

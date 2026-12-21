@@ -1,6 +1,7 @@
 """Bounded recording buffers. No RAM disk, extra service or preallocation."""
 
 import io
+import math
 import os
 import queue
 import threading
@@ -165,6 +166,15 @@ class Pool:
                     ).fetchone():
                         db.execute("DELETE FROM copies WHERE clip=?", (r["id"],))
                         db.execute("DELETE FROM clips WHERE id=?", (r["id"],))
+                        if s.get("gap:" + r["cam"]):
+                            from .gaps import enqueue
+
+                            enqueue(
+                                db,
+                                r["cam"],
+                                r["start"],
+                                math.ceil(r["start"] + r["seconds"]),
+                            )
                         from .vault import thumbnail
 
                         thumbnail(path).unlink(missing_ok=True)

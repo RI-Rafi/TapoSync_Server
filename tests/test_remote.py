@@ -2,6 +2,7 @@
 
 import json
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +20,9 @@ from taposync.topo_client import TapoCloud, validate_region
 @pytest.fixture
 def dashboard(tmp_path, monkeypatch):
     s = Store(tmp_path)
-    app = build(Engine(s))
+    engine = Engine(s)
+    app = build(engine)
+    app.state.test_engine = engine
     c = TestClient(
         app,
         base_url="http://127.0.0.1:8765",
@@ -186,8 +189,6 @@ def test_login_region():
 
 @pytest.mark.parametrize("mode", ["local", "ram"])
 def test_automatic_after_restart(dashboard, monkeypatch, mode):
-    import threading
-
     from taposync.autosync import Sync
     from taposync.store import reveal
 
@@ -264,6 +265,46 @@ def test_automatic_after_restart(dashboard, monkeypatch, mode):
         "automatic/camera-2", enabled=False, confirmPassword=login["password"]
     ).is_success
     assert not s.get("auto:camera-2")
+
+
+def test_recovery_pairing_never_restarts_live_worker(dashboard):
+    s, c, login, post, _ = dashboard
+    cfg = s.cameras()["camera-1"]
+    cfg.host = "192.168.1.99"
+    cfg.enabled = True
+    s.save("camera-1", cfg, ["test", "test-only"])
+    live_stop = threading.Event()
+    c.app.state.test_engine.workers["camera-1"] = (live_stop, None, cfg.worker_config())
+    selected = c.get("/api/remote").json()
+    command = dict(
+        enabled=True, gapRecovery=True, camera=0, selection=selected["selection"]
+    )
+    url = "automatic/camera-1"
+    assert post(url, **command).status_code == 401
+    command["confirmPassword"] = login["password"]
+    assert post(url, **command).status_code == 400  # mismatched C210
+    session = next(iter(c.app.state.security.sessions.values()))
+    conn = session["remote"]
+    conn.view["devices"][0]["model"] = "C225"
+    conn.client.selected["deviceModel"] = "C225"
+    assert post(url, **{**command, "selection": "stale"}).status_code == 409
+    assert post(url, **command).is_success
+    assert s.get("gap:camera-1") and not s.get("auto:camera-1")
+    assert s.cameras()["camera-1"].worker_config() == cfg.worker_config()
+    first = s.get("gap:camera-1")
+    s.run("insert into sd_gaps(cam,start,end) values('camera-1',100,140)")
+    conn.client.selected["deviceId"] = "replacement"
+    assert post(url, **command).status_code == 409
+    assert first == s.get("gap:camera-1")
+    assert post("disconnect").is_success
+    data = c.get("/api/state").json()["cameras"][0]
+    assert data["recovery"]["seconds"] == 40 and data["source"] == "live"
+    assert post(
+        url, enabled=False, gapRecovery=True, confirmPassword=login["password"]
+    ).is_success
+    assert not s.get("gap:camera-1") and not s.rows("SELECT * FROM sd_gaps")
+    assert s.cameras()["camera-1"].enabled
+    assert not live_stop.is_set()
 
 
 @pytest.mark.parametrize("initial", ["today", "retention"])

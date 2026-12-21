@@ -13,7 +13,7 @@ from fastapi import HTTPException, Request
 from .media import finish
 from .relay import MAX_BYTES, MAX_SECONDS, Notice, Trial, explain
 from .security import machine_only
-from .store import DAY, GB, key_for, protect
+from .store import DAY, GB, key_for, protect, reveal
 
 
 class Connection:
@@ -136,12 +136,24 @@ def install_remote(app, security, store, transfer, engine):
     def automatic(request: Request, cid: str, data: dict):
         machine_only(request)
         security.confirm(request, data)
-        cam = store.cameras().get(cid)
-        if not cam or cam.source != "direct" or type(data.get("enabled")) is not bool:
-            raise HTTPException(400, "Choose a Remote Tapo camera.")
-        with security.lock:
+        gap = data.get("gapRecovery") is True
+        with store.recovery_guard, security.lock:
+            cam = store.cameras().get(cid)
+            if not cam or type(data.get("enabled")) is not bool:
+                raise HTTPException(400, "Choose a camera and an action.")
+            if gap:
+                if (
+                    cam.source != "live"
+                    or model_code(cam.model) != "C225"
+                    or (data["enabled"] and not cam.enabled)
+                ):
+                    raise HTTPException(
+                        400, "Select an enabled local RTSP C225 camera."
+                    )
+            elif cam.source != "direct":
+                raise HTTPException(400, "Choose a Remote Tapo camera.")
             current = session(request)
-            key = "auto:" + cid
+            key = ("gap:" if gap else "auto:") + cid
             if data["enabled"]:
                 conn = current.get("remote")
                 if not conn or not conn.lock.acquire(False):
@@ -173,7 +185,28 @@ def install_remote(app, security, store, transfer, engine):
                         "model": model_code(cam.model),
                     }
                     with store.mutex, store.db as db:
-                        if not store.get(key):
+                        if gap:
+                            existing = store.get(key)
+                            if (
+                                existing
+                                and json.loads(reveal(existing))["device"]
+                                != saved["device"]
+                            ):
+                                raise HTTPException(
+                                    409,
+                                    "A different C225 is already paired. Stop recovery before pairing a replacement.",
+                                )
+                            if (
+                                not existing
+                                and engine.state.get(cid, {}).get("status")
+                                == "Recording"
+                            ):
+                                db.execute(
+                                    "INSERT OR REPLACE INTO config(k,v) VALUES(?,?)",
+                                    ("gapedge:" + cid, int(time.time())),
+                                )
+                            db.execute("UPDATE sd_gaps SET retry=0 WHERE cam=?", (cid,))
+                        elif not store.get(key):
                             start = start_value(data.get("range", "retention"))
                             db.execute(
                                 "INSERT OR REPLACE INTO config(k,v) VALUES(?,?)",
@@ -185,8 +218,23 @@ def install_remote(app, security, store, transfer, engine):
                         )
                 finally:
                     conn.lock.release()
+            elif gap:
+                from .gaps import forget
+
+                with store.mutex, store.db as db:
+                    forget(db, cid)
             else:
                 store.run("DELETE FROM config WHERE k IN (?,?)", (key, "sdfrom:" + cid))
+            if gap:
+                engine.gap_state.pop(cid, None)
+                store.log(
+                    "settings",
+                    "SD gap recovery enabled."
+                    if data["enabled"]
+                    else "SD gap recovery disabled. Pairing and pending gaps cleared.",
+                    cid,
+                )
+                return {"ok": True}
             stop_worker(cid)
         store.log(
             "settings",

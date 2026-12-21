@@ -24,11 +24,15 @@ class Engine:
         self.workers = {}
         self.previews = {}
         self.state = {}
+        self.gap_state = {}
+        self.ready_for_gaps = threading.Event()
         self.threads = []
         self.started = int(time.time())
         self.errors = {}
 
     def start(self):
+        from .gaps import run as recover_gaps
+
         previous = self.s.get("heartbeat")
         if previous and self.started - previous > 15:
             self.s.log(
@@ -38,6 +42,7 @@ class Engine:
         self.s.log("system", "TapoSync started. Checking unfinished recordings.")
         self.threads = [
             spawn(self.manage),
+            spawn(recover_gaps, self),
             *(spawn(self.cloud_loop, c) for c in self.clouds.values()),
         ]
 
@@ -95,6 +100,7 @@ class Engine:
             try:
                 self.s.root()
                 if cfg.source == "live":
+                    self.state[cid]["connection"] = time.monotonic_ns()
                     live(self.s, cid, cfg, stop, report, self.previews)
                     if not stop.is_set():
                         raise OSError("Source closed")
@@ -176,7 +182,7 @@ class Engine:
         cams = self.s.cameras()
         root = self.s.root()
         for cid, cfg in cams.items():
-            for path in (root / cid).glob("*/*/*/*.ready"):
+            for path in sorted((root / cid).glob("*/*/*/*.ready")):
                 if not path.resolve().is_relative_to(root.resolve()):
                     continue
                 try:
@@ -242,6 +248,7 @@ class Engine:
                         self.s.run("DELETE FROM clips WHERE id=?", (r["id"],))
                     last = now
                 self.finalize()
+                self.ready_for_gaps.set()
             except Exception as e:  # noqa: BLE001 - supervisor logs the fault and retries the worker
                 if time.time() - self.errors.get("disk", 0) > 60:
                     self.s.log(

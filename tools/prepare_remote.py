@@ -80,6 +80,11 @@ code = code.replace(
     "from urllib.request import Request, HTTPRedirectHandler, HTTPSHandler, build_opener",
 )
 # Allow the unattended worker to pace actual relay reads before buffering.
+compete = "'X-Compete': '1'"
+assert code.count(compete) == 1
+code = code.replace(
+    compete, "'X-Compete': '0' if getattr(self, 'gap_recovery', False) else '1'"
+)
 wrap = "with self.verify_context.wrap_socket(plain, server_hostname=host) as sock:"
 assert code.count(wrap) == 1
 code = code.replace(
