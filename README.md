@@ -88,6 +88,10 @@ The dashboard reads the desktop client ID and secret locally. TapoSync requests 
 
 On **Overview**, choose **Live view** on an enabled local RTSP camera. The player waits for a keyframe from the active H.264 recording and starts muted. Use the speaker button for AAC or G.711 audio when recording audio is enabled. Up to two signed-in viewers can share the existing camera connection. Closing the player leaves the recorder running. Live view uses the dashboard's existing access controls and port. Remote Tapo and export folder cards still play their latest recordings. Open **Recordings** to play saved footage from any camera.
 
+### RTSP timing and playback
+
+Live capture checks audio and video packet times before recording and preview. When timestamps repeat, jump or reset, the recorder estimates the next timestamp using the encoded frame rate or audio samples. Video is still copied without re-encoding. The recorder logs timing corrections in **Activity log** at most once per 15 minutes per connection. Each clip starts on a keyframe, so a 30-second target can run longer. A real interruption can still leave a gap. Timestamp correction cannot recreate pictures that never arrived or repair frames missing from older files.
+
 ## Recording calendar and local deletion
 
 Open **Recordings → All dates** to see the recording calendar. Blue squares mark days with matching clips on the server or in a verified cloud backup. Dates use the recorder's local clock and follow the camera and recording filters. Each clip counts once across all locations. A day loses its highlight when its last matching copy disappears from the catalog.

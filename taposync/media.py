@@ -240,7 +240,7 @@ def finish_buffer(store, cid, raw, start, cfg, event, recovered):
         target = Scratch(store.pool, out.with_suffix(".mux"))
         try:
             remux(raw, target, cfg.audio)
-        except Exception:
+        except Exception:  # noqa: BLE001 - preserve the capture for the disk muxer on any failure
             target.close()
             target.path.unlink(missing_ok=True)
             raw.spill()
@@ -253,7 +253,7 @@ def finish_buffer(store, cid, raw, start, cfg, event, recovered):
             target,
             jpeg,
             cfg.sensitivity,
-            bool(re.search(r"\bC210\b", cfg.model, re.I)),
+            bool(re.search(r"\bC210\b", cfg.model, re.IGNORECASE)),
             event,
         )
         image = jpeg.getvalue()
@@ -345,7 +345,7 @@ def finish_disk(store, cid, path, start, cfg, event=False, recovered=0):
             tmp if encrypted else out,
             preview,
             cfg.sensitivity,
-            bool(re.search(r"\bC210\b", cfg.model, re.I)),
+            bool(re.search(r"\bC210\b", cfg.model, re.IGNORECASE)),
             event,
         )
         if encrypted:
@@ -428,13 +428,93 @@ def publish(
         store.pool.wake[p].set()
 
 
+class CaptureClock:
+    """Keep one continuous decode clock per RTSP track, across file boundaries."""
+
+    def __init__(self, stream):
+        codec = stream.codec_context
+        self.reordered = stream.type == "video" and codec.has_b_frames
+        self.period = self.bytes_per_second = 0
+        if stream.type == "video":
+            rate = codec.framerate or stream.guessed_rate
+            if rate and 1 <= rate <= 120:
+                self.period = 1 / float(rate)
+        elif codec.sample_rate:
+            if codec.name in ("pcm_alaw", "pcm_mulaw"):
+                self.bytes_per_second = codec.sample_rate * codec.channels
+            elif codec.frame_size:
+                self.period = codec.frame_size / codec.sample_rate
+        self.raw = self.fixed = self.arrival = None
+        self.step = 0
+        self.corrections = 0
+
+    def apply(self, packet, now):
+        # A demuxer flush packet has no payload. A real packet can lack a
+        # timestamp. Never infer presentation order from DTS for B frames.
+        if not packet.size or not packet.time_base:
+            return False
+        dts, pts = packet.dts, packet.pts
+        if self.reordered and (dts is None or pts is None):
+            return False
+        raw = dts if dts is not None else pts
+        offset = pts - dts if pts is not None and dts is not None else 0
+        unit = float(packet.time_base)
+        seconds = (
+            packet.size / self.bytes_per_second
+            if self.bytes_per_second
+            else self.period
+        )
+        step = seconds / unit if seconds else max(0, packet.duration or 0)
+        if self.fixed is None:
+            # FFmpeg can emit the very first RTSP IDR without either timestamp.
+            # It is still the start of a usable GOP, unlike an empty flush packet.
+            fixed = raw if raw is not None else 0
+        else:
+            delta = raw - self.raw if raw is not None and self.raw is not None else None
+            expected = self.step or step
+            # A clock adjustment can leap forward and then retreat by the
+            # same amount. Fix both edges before any muxer sees the packet.
+            # Arrival time only corroborates gaps, never drives normal cadence.
+            elapsed = now - self.arrival
+            jump = (
+                expected
+                and delta is not None
+                and abs(delta - expected) > max(1, expected * 0.45)
+            )
+            real_gap = (
+                delta is not None
+                and delta > expected
+                and abs(delta * unit - elapsed) <= min(0.1, 0.2 * delta * unit)
+            )
+            if delta is None or delta <= 0 or (jump and not real_gap):
+                delta = max(1, expected)
+                self.corrections += 1
+            fixed = self.fixed + delta
+            # When the camera returns to its original clock, remove rounding
+            # drift from the estimated intervals (e.g. 66/67 ms at 15 fps).
+            if (
+                raw is not None
+                and abs(raw - fixed) <= min(expected * 0.2, 0.006 / unit)
+                and raw > round(self.fixed)
+            ):
+                fixed = raw
+        self.raw, self.fixed, self.arrival, self.step = raw, fixed, now, step
+        packet.dts = round(fixed)
+        packet.pts = packet.dts + offset
+        if seconds:
+            packet.duration = max(1, round(fixed + step) - packet.dts)
+        return True
+
+
 def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None):
     video = media.streams.video[0]
     tracks = [video] + (list(media.streams.audio[:1]) if cfg.audio else [])
     output = None
     current = None
     scratch = None
-    stamps = {}
+    clocks = {s.index: CaptureClock(s) for s in tracks}
+    next_notice = 0
+    video_count = 0
     start = 0
     first = None
     lastbeat = 0
@@ -460,13 +540,14 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None)
         for p in media.demux(*tracks):
             if stop.is_set():
                 break
-            if p.dts is None or p.pts is None or p.stream not in tracks:
+            now_mono = time.monotonic()
+            if p.stream not in tracks or not clocks[p.stream.index].apply(p, now_mono):
                 continue
             is_video = p.stream == video
             pts = float(p.dts * p.time_base)
             if is_video:
-                lastvideo = time.monotonic()
-            elif time.monotonic() - lastvideo > 15:
+                lastvideo = now_mono
+            elif now_mono - lastvideo > 15:
                 raise OSError("Video stalled")
             if preview and preview.viewers:
                 preview.push(p, tracks)
@@ -476,6 +557,18 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None)
                 and (output is None or pts - first >= cfg.seconds - 0.05)
             ):
                 close()
+                if first is not None:
+                    repairs = sum(c.corrections for c in clocks.values())
+                    if repairs and now_mono >= next_notice:
+                        store.log(
+                            "timing",
+                            f"Corrected {repairs} RTSP timestamp jumps. Saved {video_count} video frames in {pts - first:.1f}s.",
+                            cid,
+                        )
+                        next_notice = now_mono + 900
+                    for c in clocks.values():
+                        c.corrections = 0
+                video_count = 0
                 if not store.cleanup(incoming=16_000_000):
                     raise OSError("Archive full")
                 now = int(clock())
@@ -508,7 +601,6 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None)
                 )
                 streams = {s.index: output.add_stream_from_template(s) for s in tracks}
                 first = pts
-                stamps = {}
             if output is None or pts < first:
                 continue
             if is_video and pts - first > cfg.seconds + 30:
@@ -517,11 +609,10 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None)
             offset = round(first / float(p.time_base))
             p.dts -= offset
             p.pts -= offset
-            if p.dts <= stamps.get(idx, -1):
-                continue
-            stamps[idx] = p.dts
             p.stream = streams[idx]
             output.mux(p)
+            if is_video:
+                video_count += 1
             if is_video and time.monotonic() - lastbeat > 3:
                 report("Recording", last=int(time.time()))
                 lastbeat = time.monotonic()
