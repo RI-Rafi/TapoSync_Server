@@ -26,9 +26,9 @@ export function TimeDial({ time, change }) {
   const [h, m] = time.split(":").map(Number);
   const moving = useRef(null);
   const svg = useRef<SVGSVGElement>(null);
-  function set(hand, value) {
-    if (hand === "hour") change(two((value + 24) % 24) + ":" + two(m));
-    else change(two(h) + ":" + two((value + 60) % 60));
+  function set(hour, minute) {
+    const total = (hour * 60 + minute + 1440) % 1440;
+    change(two(Math.floor(total / 60)) + ":" + two(total % 60));
   }
   function move(e) {
     const bounds = svg.current.getBoundingClientRect();
@@ -36,21 +36,30 @@ export function TimeDial({ time, change }) {
     const y = e.clientY - bounds.top - bounds.height / 2;
     const radius = (Math.hypot(x, y) * 100) / bounds.width;
     if (radius < 5) return;
-    if (!moving.current)
-      moving.current = {
-        hand:
-          e.target.closest("[data-hand]")?.dataset.hand ||
-          (radius < 30 ? "hour" : "minute"),
-        hour: h,
-      };
     const angle = Math.atan2(x, -y) / (2 * Math.PI);
+    const minute = (Math.round(angle * 60) + 60) % 60;
+    if (!moving.current) {
+      const hand = e.target.closest("[data-hand]")?.dataset.hand;
+      moving.current = {
+        hand: hand || (radius < 30 ? "hour" : "minute"),
+        hour: h,
+        // A tap on the dial selects a minute in the current hour.
+        minute: hand === "minute" ? m : minute,
+      };
+    }
     const drag = moving.current;
-    if (drag.hand === "minute") set("minute", Math.round(angle * 60));
-    else {
+    if (drag.hand === "minute") {
+      // Keep each crossing of 12, even between React renders or on reversal.
+      const delta = minute - drag.minute;
+      if (delta < -30) drag.hour = (drag.hour + 1) % 24;
+      if (delta > 30) drag.hour = (drag.hour + 23) % 24;
+      drag.minute = minute;
+      set(drag.hour, minute);
+    } else {
       // Choose the closest hour on the 24-hour clock, including across noon.
       const hour = Math.round(angle * 12 - m / 60);
       drag.hour = (hour + 12 * Math.round((drag.hour - hour) / 12) + 24) % 24;
-      set("hour", drag.hour);
+      set(drag.hour, m);
     }
   }
   function hand(unit, deg, length, value, max, color) {
@@ -69,10 +78,9 @@ export function TimeDial({ time, change }) {
             ["ArrowUp", "ArrowRight", "ArrowDown", "ArrowLeft"].includes(e.key)
           ) {
             e.preventDefault();
-            set(
-              unit,
-              value + (["ArrowUp", "ArrowRight"].includes(e.key) ? 1 : -1),
-            );
+            const step = ["ArrowUp", "ArrowRight"].includes(e.key) ? 1 : -1;
+            if (unit === "minute") set(h, m + step);
+            else set(h + step, m);
           }
         }}
       >
@@ -149,7 +157,7 @@ export function TimeDial({ time, change }) {
       <button
         type="button"
         title="Switch AM or PM"
-        onClick={() => set("hour", h + 12)}
+        onClick={() => set(h + 12, m)}
       >
         {h < 12 ? "AM" : "PM"}
       </button>
