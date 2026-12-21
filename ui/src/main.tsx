@@ -1147,6 +1147,8 @@ function RecordingCalendar({ cam, kind, day, choose, close }) {
 
 function Archive({
   st,
+  down,
+  refreshState,
   save,
   play,
   selected,
@@ -1167,11 +1169,14 @@ function Archive({
     [loading, wait] = useState(true),
     [error, fail] = useState("");
   const deletable = (r) => st.local && r.local && !r.pin && !r.buffered;
+  const canExport = st.local || (!down && st.exports.tailnet);
   const marked = new Set(selected.map(clipKey));
   const removable = selected.filter(deletable);
   const all = rows.length > 0 && rows.every((r) => marked.has(clipKey(r)));
   const hint = selected.length
-    ? "Import selected recordings into a folder on this recorder"
+    ? st.local
+      ? "Import selected recordings into a folder on this recorder"
+      : "Download selected recordings over Tailscale"
     : "Import event · Add an MP4 from your device to Recordings. Select clips to copy them to a recorder folder.";
   function change(next) {
     paginate(next);
@@ -1294,6 +1299,8 @@ function Archive({
     };
   }, [query, revision, imported, !!selected.length]);
   function openImport() {
+    if (selected.length && !canExport)
+      return tell("Reconnect to the recorder to export.");
     if (selected.length) review(true);
     else external();
   }
@@ -1385,9 +1392,11 @@ function Archive({
           )}
         </div>
       </div>
-      {saving && (
+      {saving && canExport && (
         <Modal name="Import recordings" onClose={() => review(false)}>
           <SaveRecordings
+            destinations={st.exports}
+            refresh={refreshState}
             items={selected}
             cameras={st.cameras}
             external={() => {
@@ -1424,7 +1433,7 @@ function Archive({
             : ""}
         </small>
       )}
-      {st.local && (!!rows.length || !!selected.length) && (
+      {canExport && (!!rows.length || !!selected.length) && (
         <div
           className={"row archive-tools" + (selected.length ? " choosing" : "")}
         >
@@ -1549,7 +1558,7 @@ function Archive({
                 <Pin />
               </button>
             </div>
-            {st.local && (
+            {canExport && (
               <div className="row clip-actions">
                 <button
                   className="ghost"
@@ -2306,6 +2315,8 @@ function App({ lock }) {
           {page === 2 && (
             <Archive
               st={st}
+              down={down}
+              refreshState={refresh}
               save={save}
               play={play}
               selected={selection}

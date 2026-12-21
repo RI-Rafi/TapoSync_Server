@@ -191,6 +191,7 @@ def build(engine: Engine, lan_host=""):
         return {
             "now": now,
             "recorderTime": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)),
+            "exports": recordings.options(s, security, request),
             "started": engine.started,
             "settings": cfg,
             "buffer": s.pool.snapshot(),

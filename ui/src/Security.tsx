@@ -300,6 +300,7 @@ const actions = {
   export: "Back up recovery key",
   idle: "Change lock timer",
   tailscale: "Change Tailscale access",
+  "export-folder": "Change remote export folder access",
   settings: "Apply storage settings",
   cameras: "Save camera settings",
   pin: "Change clip protection",
@@ -421,7 +422,7 @@ export function Confirm({ request, close, api, tell, lock }) {
     </div>
   );
 }
-function TailscaleAccess({ network, change }) {
+function TailscaleAccess({ network, change, folder, approved }) {
   const [copied, setCopied] = useState("");
   const { enabled, url, status, fingerprint } = network;
   async function copyUrl() {
@@ -448,7 +449,7 @@ function TailscaleAccess({ network, change }) {
                 "tailscale",
                 { enabled: !enabled },
                 enabled
-                  ? "Close the Tailscale listener and sign out its browsers? Approved browsers will stay on the list."
+                  ? "Stop remote transfers, revoke folder access and sign out Tailscale browsers? Browser approvals stay on the list."
                   : "Allow HTTPS sign-in on this recorder’s Tailscale IPv4 address, port 8443? Devices with network access still need your login and browser approval. The setting persists across restarts. LAN access stays unchanged.",
               )
             }
@@ -460,6 +461,41 @@ function TailscaleAccess({ network, change }) {
           ? status
           : "Connect from your other devices using Tailscale. LAN access is independent."}
       </small>
+      {enabled && (
+        <div className="export-access">
+          <label className="row toggle">
+            <b>Save to recorder from Tailscale</b>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Save to recorder from Tailscale"
+              disabled={!folder && !approved}
+              checked={approved}
+              onChange={() =>
+                change(
+                  "export-folder",
+                  { enabled: !approved, folder },
+                  approved
+                    ? "Stop allowing remote exports to this folder?"
+                    : "Allow approved Tailscale browsers with the master password to save unencrypted videos to " +
+                        folder +
+                        "? Any sync service watching it will receive these files.",
+                )
+              }
+            />
+          </label>
+          <small>
+            {folder ||
+              "First save selected recordings to a folder on this recorder."}
+          </small>
+          {folder && (
+            <small>
+              Changing the last folder or turning off Tailscale revokes this
+              permission. Browser downloads work independently.
+            </small>
+          )}
+        </div>
+      )}
       {url && (
         <>
           <div className="inline tail-url">
@@ -679,7 +715,12 @@ export function Security({ api, save, lock }) {
                 ? "LAN sign-in requires HTTPS, a private source address, and browser approval."
                 : "LAN access requires an explicit launch option."}
             </small>
-            <TailscaleAccess network={sec.tailscale} change={doIt} />
+            <TailscaleAccess
+              network={sec.tailscale}
+              change={doIt}
+              folder={sec.exportFolder}
+              approved={sec.folderApproved}
+            />
             {sec.ports === null ? (
               <p>Windows did not provide listener information.</p>
             ) : sec.ports.length ? (

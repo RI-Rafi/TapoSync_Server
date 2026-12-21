@@ -130,6 +130,27 @@
 .save-recordings .inline input {
   margin: 0;
 }
+.export-note,
+.export-access {
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.export-access {
+  background: #11161c;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.save-recordings label.row input {
+  margin: 0;
+}
+.save-recordings:has(select) .selected-times {
+  max-height: 21dvh;
+}
+.save-recordings label select {
+  text-overflow: ellipsis;
+}
 .save-recordings label .inline {
   margin-top: 7px;
 }

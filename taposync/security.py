@@ -315,6 +315,11 @@ class Access:
                 return JSONResponse({"detail": "Unrecognized host or network."}, 403)
             path = r.url.path
             if path.startswith("/api/"):
+                if SCOPE not in r.scope and (
+                    path == "/api/tailnet-export"
+                    or path.startswith("/api/recording-download/")
+                ):
+                    return JSONResponse({"detail": "Tailscale access required."}, 403)
                 origin = r.headers.get("origin")
                 if (origin and origin != str(r.base_url).rstrip("/")) or r.headers.get(
                     "sec-fetch-site", "same-origin"
@@ -464,6 +469,8 @@ class Access:
                 "devices": devices if here else [],
                 "lan": self.lan,
                 "tailscale": self.tailnet.status() if here else None,
+                "exportFolder": s.get("export-folder", "") if here else "",
+                "folderApproved": bool(here and s.get("export-approved")),
                 "ports": listeners() if here else [],
                 "audit": s.rows("SELECT * FROM audit ORDER BY id DESC LIMIT 120")
                 if here
@@ -503,8 +510,22 @@ class Access:
                     s.set("owner", json.dumps(owner))
                     self.sessions.clear()
                     self.audit(request, "Password changed. All sessions closed.")
+                elif action == "export-folder" and isinstance(
+                    data.get("enabled"), bool
+                ):
+                    from .recordings import approve_folder
+
+                    approve_folder(self, data)
+                    self.audit(
+                        request,
+                        "Tailscale export folder approved"
+                        if data["enabled"]
+                        else "Tailscale export folder revoked",
+                    )
                 elif action == "tailscale" and isinstance(data.get("enabled"), bool):
                     self.tailnet.configure(data["enabled"])
+                    if not data["enabled"]:
+                        s.set("export-approved", "")
                     self.audit(
                         request,
                         "Tailscale access enabled"

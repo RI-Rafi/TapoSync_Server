@@ -4,7 +4,7 @@ import io
 import json
 import os
 import re
-import shutil
+import secrets
 import stat
 import string
 import subprocess
@@ -12,18 +12,17 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Literal
 
 import av
 import httpx
 import win32file
 from fastapi import HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, Field, PositiveInt
-from starlette.concurrency import run_in_threadpool
 
 from . import vault
-from .security import machine_only
-from .store import GB, key_for
+from .security import local, machine_only
 
 # A slow preview or cloud copy must not occupy a capture encryption slot.
 playback_budget = threading.BoundedSemaphore(2)
@@ -42,22 +41,28 @@ def backups(engine, row):
             yield worker, {**row, **copy}
 
 
-def copy_clip(engine, row, output):
+def copy_clip(engine, row, output, check=None):
     """Prefer local, then pending RAM, then a verified provider. Never combine partial reads."""
     s = engine.s
     encrypted = row["path"].endswith(".enc")
     expected = row["size"]
 
     def write(blocks):
+        def checked():
+            for chunk in blocks:
+                if check:
+                    check()
+                yield chunk
+
         output.seek(0)
         output.truncate()
         if encrypted:
-            data = b"".join(blocks)
+            data = b"".join(checked())
             if len(data) != expected:
                 raise ValueError("Incomplete clip")
             output.write(vault.decrypt(s, data))
         else:
-            for chunk in blocks:
+            for chunk in checked():
                 output.write(chunk)
             if output.tell() != expected:
                 raise ValueError("Incomplete clip")
@@ -139,10 +144,20 @@ def fragment(data):
         ) from None
 
 
-class Selection(BaseModel):
-    folder: str = Field(min_length=3, max_length=500)
+class Batch(BaseModel):
+    mode: Literal["separate", "merge", "sequences"] = "separate"
+    index: bool = Field(default=False, strict=True)
     # Camera and original start protect a stale selection from SQLite ID reuse.
     cameras: dict[str, list[tuple[PositiveInt, PositiveInt]]]
+
+
+class Selection(Batch):
+    folder: str = Field(min_length=3, max_length=500)
+
+
+class TailSelection(Batch, extra="forbid"):
+    target: Literal["browser", "approved"]
+    confirmPassword: str = Field(repr=False, exclude=True)
 
 
 def local_folder(value):
@@ -169,7 +184,7 @@ def local_folder(value):
     return path.resolve(strict=True)
 
 
-def destination(s, folder):
+def export_root(s, folder):
     root = local_folder(folder)
     excluded = [s.home, Path(s.settings.archive)]
     excluded.extend(
@@ -182,49 +197,67 @@ def destination(s, folder):
             400,
             "Choose a folder outside TapoSync data, recordings and watched folders.",
         )
+    return root
+
+
+def destination(root):
     return Path(
         tempfile.mkdtemp(prefix=time.strftime("TapoSync %Y-%m-%d_%H-%M-%S "), dir=root)
     )
 
 
-def save_one(engine, dest, cam, clip, start):
-    s = engine.s
-    rows = s.rows(
-        "SELECT * FROM clips WHERE id=? AND cam=? AND start=?", (clip, cam, start)
-    )
-    if not rows:
-        return "Recording no longer available."
-    row = rows[0]
+def options(s, security, request):
+    remote = security.tailnet.accepts(request)
+    return {
+        "last": s.get("export-folder", "") if local(request) else "",
+        "tailnet": remote,
+        "approved": bool(remote and s.get("export-approved")),
+    }
+
+
+def identity(root):
+    info = root.stat()
+    return json.dumps([str(root), info.st_dev, info.st_ino])
+
+
+def approve_folder(security, data):
+    s = security.s
+    if not data["enabled"]:
+        s.set("export-approved", "")
+        return
+    saved = s.get("export-folder")
+    if not security.tailnet.enabled or not saved or data.get("folder") != saved:
+        raise HTTPException(409, "Refresh Security and confirm the last folder again.")
     try:
-        dest.mkdir(exist_ok=True)
-        local_folder(str(dest))
-        reserve = (
-            s.settings.reserve * GB
-            if dest.anchor.lower() == Path(s.settings.archive).anchor.lower()
-            else 0
-        )
-        if shutil.disk_usage(dest).free < row["size"] + reserve:
-            return "Insufficient free space after the storage reserve."
-        final = dest / (Path(key_for(cam, start)).name + ".mp4")
-        # Windows rename refuses an existing destination, including a repeated
-        # wall time during daylight saving. Never replace a completed copy.
-        if final.exists():
-            final = final.with_stem(f"{final.stem}-{clip}")
-        fd, tmp = tempfile.mkstemp(dir=dest, suffix=".partial")
-        partial = Path(tmp)
+        s.set("export-approved", identity(export_root(s, saved)))
+    except (OSError, ValueError):
+        raise HTTPException(
+            400, "Folder unavailable. Save a local export first."
+        ) from None
+
+
+def approved_root(s):
+    value = s.get("export-approved", "")
+    if value:
         try:
-            with os.fdopen(fd, "wb") as out:
-                copy_clip(engine, row, out)
-                out.flush()
-                os.fsync(out.fileno())
-            partial.rename(final)
-        finally:
-            partial.unlink(missing_ok=True)
-    except HTTPException as exc:
-        return exc.detail
-    except (ValueError, OSError):
-        return "Cannot write to this folder. Check permissions and space."
-    return ""
+            root = export_root(s, s.get("export-folder", ""))
+            if identity(root) == value:
+                return root, value
+        except (OSError, ValueError, HTTPException):
+            pass
+    raise HTTPException(403, "Have the recorder owner approve a folder in Security.")
+
+
+def validate(s, data):
+    cameras = s.cameras()
+    items = [(cam, i, t) for cam, group in data.cameras.items() for i, t in group]
+    if (
+        not 1 <= len(items) <= 1000
+        or len({i for _, i, _ in items}) != len(items)
+        or any(cam not in cameras or i >= 2**63 or t >= 2**63 for cam, i, t in items)
+    ):
+        raise HTTPException(400, "Choose up to 1,000 distinct recordings.")
+    return sorted(items, key=lambda item: (item[0], item[2], item[1]))
 
 
 def install(app, engine, security):
@@ -269,24 +302,22 @@ def install(app, engine, security):
                 400, "Choose an accessible local folder on the recorder."
             ) from None
 
-    @app.post("/api/save-recordings")
-    def save_recordings(request: Request, data: Selection):
-        machine_only(request)
-        cameras = s.cameras()
-        items = [(cam, i, t) for cam, group in data.cameras.items() for i, t in group]
-        if (
-            not 1 <= len(items) <= 1000
-            or len(set(items)) != len(items)
-            or any(
-                cam not in cameras or i >= 2**63 or t >= 2**63 for cam, i, t in items
-            )
-        ):
-            raise HTTPException(400, "Choose up to 1,000 distinct recordings.")
+    def begin(request, data, root=None, approval=None):
+        from .exports import Export
+
+        items = validate(s, data)
         if not busy.acquire(False):
-            raise HTTPException(409, "Another recording import is running.")
+            raise HTTPException(409, "Another export is running. Try again shortly.")
         try:
-            batch = destination(s, data.folder)
-            security.audit(request, "Save recordings", str(len(items)))
+            job = Export(
+                engine, security, request, items, data.mode, data.index, root, approval
+            )
+            security.audit(
+                request,
+                "Download batch" if root is None else "Save recordings",
+                f"{len(items)} clips · {data.mode}",
+            )
+            return job.response(busy)
         except (OSError, ValueError):
             busy.release()
             raise HTTPException(
@@ -296,29 +327,54 @@ def install(app, engine, security):
             busy.release()
             raise
 
-        def line(**values):
-            return json.dumps(values) + "\n"
+    @app.post("/api/save-recordings")
+    def save_recordings(request: Request, data: Selection):
+        machine_only(request)
+        try:
+            root = export_root(s, data.folder)
+        except (OSError, ValueError):
+            raise HTTPException(
+                400, "Choose an existing, writable folder on a local drive."
+            ) from None
+        return begin(request, data, root)
 
-        async def progress():
-            try:
-                yield line(folder=str(batch))
-                for cam, i, t in items:
-                    if engine.shutdown.is_set() or not await run_in_threadpool(
-                        security.authenticate, request
-                    ):
-                        yield line(stopped=True)
-                        return
-                    name = re.sub(
-                        r'[<>:"/\\|?*\x00-\x1f]', "_", cameras[cam].name
-                    ).strip(" .")
-                    sub = (
-                        batch
-                        / f"{list(cameras).index(cam) + 1:02} - {name or 'Camera'}"
-                    )
-                    error = await run_in_threadpool(save_one, engine, sub, cam, i, t)
-                    yield line(id=i, cam=cam, start=t, error=error)
-                yield line(done=True)
-            finally:
-                busy.release()
+    @app.post("/api/tailnet-export")
+    def prepare(request: Request, data: TailSelection):
+        if not security.tailnet.accepts(request):
+            raise HTTPException(403, "Use an approved Tailscale browser.")
+        security.confirm(request, {"confirmPassword": data.confirmPassword})
+        if data.target == "approved":
+            return begin(request, data, *approved_root(s))
+        validate(s, data)
+        # Chrome handles the attachment as a normal download without creating
+        # a large in-memory Blob. Only the requesting session may redeem it.
+        with security.lock:
+            if not security.tailnet.accepts(request) or not security.authenticate(
+                request
+            ):
+                raise HTTPException(403, "Tailscale access ended.")
+            ticket = secrets.token_urlsafe(32)
+            security.sessions[request.state.sid]["export"] = (
+                ticket,
+                time.monotonic() + 60,
+                Batch(**data.model_dump()),
+            )
+        return {"url": "/api/recording-download/" + ticket}
 
-        return StreamingResponse(progress(), media_type="application/x-ndjson")
+    @app.get("/api/recording-download/{ticket}")
+    def download(request: Request, ticket: str):
+        with security.lock:
+            if not security.tailnet.accepts(request) or not security.authenticate(
+                request
+            ):
+                raise HTTPException(403, "Use an approved Tailscale browser.")
+            session = security.sessions[request.state.sid]
+            pending = session.get("export")
+            if (
+                not pending
+                or not secrets.compare_digest(ticket.encode(), pending[0].encode())
+                or time.monotonic() >= pending[1]
+            ):
+                raise HTTPException(404, "Download expired. Start a new download.")
+            session.pop("export")
+        return begin(request, pending[2])
