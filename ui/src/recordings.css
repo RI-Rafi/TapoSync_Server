@@ -1,0 +1,295 @@
+.archive-head {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr minmax(178px, 0.85fr) minmax(159px, 0.8fr);
+  grid-template-areas: "title title clock import" "camera kind date time";
+  align-items: center;
+  gap: 14px 12px;
+}
+.archive-title {
+  grid-area: title;
+}
+.archive-title p {
+  margin-top: 5px;
+}
+.camera-select {
+  grid-area: camera;
+}
+.kind-select {
+  grid-area: kind;
+}
+.archive-head select,
+.archive-date,
+.archive-time {
+  height: 42px;
+}
+.archive-date {
+  grid-area: date;
+}
+.archive-time {
+  grid-area: time;
+  display: flex;
+  align-items: center;
+  padding-right: 6px;
+  background: #101318;
+  border-radius: 9px;
+  border: 1px solid #323945;
+}
+.archive-time:focus-within {
+  border-color: var(--green);
+}
+.archive-time input {
+  background: transparent;
+  border: none;
+  font-weight: 550;
+  outline: none;
+}
+.archive-time button svg {
+  width: 15px;
+}
+.search-status {
+  margin: -6px 0 0;
+  color: #93caff;
+}
+.time-dial {
+  grid-area: clock;
+  justify-self: center;
+  position: relative;
+}
+.time-dial svg {
+  display: block;
+  width: 106px;
+  height: 106px;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+.time-dial g {
+  cursor: grab;
+}
+.time-dial g:active {
+  cursor: grabbing;
+}
+.time-dial g:focus-visible,
+.time-dial g:hover {
+  filter: brightness(1.25);
+}
+.time-dial button {
+  position: absolute;
+  top: 0;
+  left: 94%;
+  padding: 5px 7px;
+  border-radius: 8px;
+  font-size: 11px;
+  color: #a5ccff;
+}
+.import-arrow {
+  grid-area: import;
+  position: relative;
+  justify-self: end;
+}
+.import-arrow button {
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border-radius: 12px;
+}
+.import-arrow button svg {
+  width: 21px;
+  height: 21px;
+}
+.import-arrow [role="tooltip"] {
+  display: none;
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 5;
+  width: min(270px, 82vw);
+  padding: 12px 15px;
+  line-height: 1.5;
+  font-size: 12px;
+  border: 1px solid #374354;
+  background: #1c2430;
+  border-radius: 10px;
+  box-shadow: 0 8px 20px #0004;
+}
+.import-arrow:is(:hover, :focus-within) [role="tooltip"] {
+  display: block;
+}
+.archive-tools .inline,
+.player-tools,
+.playback-title,
+.player-actions,
+.save-recordings > .row {
+  flex-wrap: wrap;
+}
+.archive-tools .primary,
+.archive-tools button.delete-local {
+  padding: 8px 11px;
+  font-size: 12px;
+}
+.save-recordings .inline input {
+  margin: 0;
+}
+.save-recordings label .inline {
+  margin-top: 7px;
+}
+.selected-times,
+.folder-browser {
+  border: 1px solid var(--line);
+  background: #101318;
+  border-radius: 12px;
+  overflow: auto;
+  max-height: 29dvh;
+  font-size: 13px;
+}
+.selected-times .row {
+  padding: 7px 12px;
+}
+.selected-times .summary {
+  background: #1c232c;
+  padding: 10px 12px;
+}
+.selected-times .summary strong {
+  overflow-wrap: anywhere;
+}
+.selected-times .row > small {
+  margin-left: auto;
+}
+.selected-times svg,
+.folder-browser .ghost svg:first-child {
+  color: var(--green);
+}
+.selected-times .amber {
+  display: block;
+  padding: 0 12px 10px;
+}
+.folder-browser > .row {
+  padding: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.folder-browser > div:last-child {
+  padding: 5px;
+}
+.folder-browser .ghost {
+  width: 100%;
+  justify-content: start;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.folder-browser .ghost svg:last-child {
+  margin-left: auto;
+}
+.folder-browser small,
+.transfer-result small {
+  overflow-wrap: anywhere;
+}
+.transfer-result {
+  display: grid;
+  gap: 8px;
+}
+.transfer-result progress {
+  accent-color: var(--green);
+  width: 100%;
+}
+.playback-title {
+  font-size: 13px;
+  margin-top: 15px;
+  color: #bed3ed;
+}
+.recording-player video {
+  display: block;
+  background: #050709;
+  margin: 12px 0;
+  max-height: 58dvh;
+  min-height: 150px;
+}
+.playback-speeds {
+  display: flex;
+  gap: 4px;
+}
+.playback-speeds button {
+  padding: 8px 11px;
+  font-size: 12px;
+}
+.playback-speeds [aria-pressed="true"] {
+  color: var(--green);
+  background: #19362d;
+  border-color: #387e65;
+}
+.player-tools {
+  margin: 14px 0;
+}
+.player-tools input[type="checkbox"] {
+  margin: 0;
+}
+.player-actions {
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+@media (max-width: 790px) {
+  .archive-head {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 44px;
+    grid-template-areas: "title clock import" "date time time" "camera kind kind";
+    gap: 10px;
+  }
+  .archive-date {
+    padding: 8px;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .archive-title p {
+    display: none;
+  }
+  .archive-time input {
+    padding: 8px 6px;
+  }
+  .time-dial svg {
+    width: 92px;
+    height: 92px;
+  }
+  .time-dial button {
+    top: -5px;
+    left: 83%;
+  }
+  .player-actions button,
+  .player-actions a,
+  .playback-speeds button {
+    padding: 8px;
+    font-size: 12px;
+  }
+  .archive-tools.choosing {
+    padding: 6px;
+  }
+  .archive-tools .inline {
+    gap: 4px;
+  }
+}
+@media (max-width: 430px) {
+  .archive-head {
+    grid-template-columns: minmax(0, 1fr) 100px 40px;
+  }
+  .archive-title h1 {
+    font-size: 22px;
+  }
+  .archive-date svg:last-child {
+    display: none;
+  }
+  .time-dial button {
+    top: -9px;
+    left: 78%;
+  }
+  .archive-time button {
+    padding: 2px;
+  }
+  .playback-speeds {
+    width: 100%;
+  }
+  .playback-speeds button {
+    padding: 8px 4px;
+    flex: 1;
+  }
+  .player-actions {
+    gap: 4px;
+  }
+}

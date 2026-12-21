@@ -345,6 +345,7 @@ class Access:
                     "/api/settings",
                     "/api/remote/enable",
                     "/api/delete-local",
+                    "/api/save-recordings",
                 ):
                     try:
                         if not path.startswith("/api/pin/"):

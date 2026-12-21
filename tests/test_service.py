@@ -129,6 +129,13 @@ def test_api(s):
     )
     assert remote.post("/api/settings", json=state["settings"]).status_code == 403
     assert remote.get("/api/recording-days").status_code == 200
+    assert remote.get("/api/recording-folders").status_code == 403
+    assert (
+        remote.post(
+            "/api/save-recordings", json={"confirmPassword": LOGIN["password"]}
+        ).status_code
+        == 403
+    )
     assert (
         remote.post(
             "/api/delete-local",

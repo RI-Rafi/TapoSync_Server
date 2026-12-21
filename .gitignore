@@ -14,6 +14,7 @@
 !/run.py
 !/taposync/__init__.py
 !/taposync/api.py
+!/taposync/recordings.py
 !/taposync/cloud.py
 !/taposync/engine.py
 !/taposync/media.py
@@ -41,6 +42,9 @@
 !/ui/public/icon.svg
 !/ui/src/CameraArt.tsx
 !/ui/src/main.tsx
+!/ui/src/RecordingTools.tsx
+!/ui/src/RecordingPlayer.tsx
+!/ui/src/recordings.css
 !/ui/src/LiveView.tsx
 !/ui/src/Security.tsx
 !/ui/src/security.css

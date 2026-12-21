@@ -1,7 +1,9 @@
 import datetime as dt
 import io
+import json
 import threading
 import time
+from pathlib import Path
 
 import av
 import httpx
@@ -167,6 +169,150 @@ def test_delete_local_preserves_both_cloud_copies_and_playback(system, encrypted
         assert not system.clouds[provider].backend.removed
     assert c.post("/api/delete-local", json=body).json()["skipped"] == 1
     assert s.rows("SELECT * FROM copies") == records
+
+
+def test_recording_time_search_and_next(system):
+    s = system.s
+    c = client(system)
+    base = int(dt.datetime(2024, 2, 29, 18, 30).timestamp())
+    for i in range(-4, 100):
+        insert(s, start=base + i * 30)
+    same = insert(s, start=base, cam="camera-2")
+    insert(s, start=base - 86400)
+    insert(s, start=base + 86400)
+    s.run("UPDATE clips SET local=0 WHERE id=?", (same["id"],))
+    s.run(
+        "INSERT INTO copies(clip,provider,state) VALUES(?, 'mega','ok')", (same["id"],)
+    )
+    url = "/api/clips?day=2024-02-29&at=18:30"
+    rows = c.get(url).json()
+    assert len(rows) == 96
+    assert [r["start"] for r in rows[:5]] == [
+        base - 60,
+        base - 30,
+        base,
+        base,
+        base + 30,
+    ]
+    assert rows[3]["providers"] == "mega" and rows[3]["wall"] == "2024-02-29T18:30:00"
+    assert c.get(url + "&limit=3").json() == rows[:3]
+    assert c.get(url + f"&after={base}&tie={rows[2]['id']}").json()[0] == rows[3]
+    more = c.get(url + f"&after={rows[-1]['start']}&tie={rows[-1]['id']}").json()
+    assert len({r["id"] for r in rows + more}) == 103
+    assert more[-1]["start"] == base + 99 * 30
+    assert c.get(url + "&cam=camera-2").json() == [rows[3]]
+    assert c.get(
+        f"/api/clips?cam=camera-1&limit=1&after={base}&tie={rows[2]['id']}"
+    ).json() == [rows[4]]
+    assert c.get(url.replace("18:30", "23:59")).json() == more[-2:]
+    assert c.get(url.replace("18:30", "00:00")).json()[0]["start"] == base - 120
+    assert c.get(url.replace("18:30", "24:00")).status_code == 400
+    assert c.get("/api/clips?at=12:00").status_code == 400
+    assert c.get("/api/clips").json()[0]["start"] == base + 86400
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_save_selected_and_continuous_playback(system, tmp_path_factory, encrypted):
+    s = system.s
+    c = client(system)
+    path = tmp_path_factory.mktemp("selected")
+    raw = ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x96:rate=15",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=sample_rate=16000",
+        "-t",
+        3,
+        "-c:v",
+        "libx264",
+        "-c:a",
+        "aac",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "-f",
+        "mp4",
+        "pipe:1",
+    )
+    ts = int(time.time()) - 1000
+    if encrypted:
+        vault.media_key(s, create=True)
+    groups = {}
+    for cid, cfg in s.cameras().items():
+        cfg.storage_mode = "local" if cid == "camera-1" else "cloud"
+        s.save(cid, cfg)
+        rel = key_for(cid, ts) + (".mp4.enc" if encrypted else ".mp4")
+        out = s.file(rel)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        publish(
+            s,
+            cid,
+            cfg,
+            rel,
+            out,
+            ts,
+            3,
+            False,
+            True,
+            vault.encrypt(s, raw) if encrypted else raw,
+        )
+        item = s.rows("select * from clips where cam=?", (cid,))[0]
+        groups[cid] = [[item["id"], ts]]
+        system.clouds[s.settings.destination(cid)].tick()
+        res = c.get(f"/api/media/{item['id']}/video?timeline=true")
+        assert (
+            c.get(
+                f"/api/media/{item['id']}/video?timeline=true&start={ts - 1}"
+            ).status_code
+            == 404
+        )
+        assert res.status_code == 200 and b"moof" in res.content
+        assert "mp4a" in res.headers["X-Codecs"]
+        with av.open(io.BytesIO(res.content)) as media:
+            assert len(list(media.decode(video=0))) == 45
+    assert not system.clouds["drive"].backend.reads
+    assert system.clouds["mega"].backend.reads
+    catalog = s.rows("select * from clips")
+    assert [r["local"] for r in catalog] == [1, 0]
+    body = {"folder": str(path), "cameras": groups}
+    url = "/api/save-recordings"
+    assert c.post(url, json=body).status_code == 401
+    body.update(confirmPassword="test only long passphrase")
+    assert c.get("/api/recording-folders", params={"path": str(path)}).json()[
+        "path"
+    ] == str(path)
+    for bad in [
+        str(s.root()),
+        "relative",
+        r"\\server\share",
+        str(path / ".." / path.name),
+    ]:
+        assert c.post(url, json={**body, "folder": bad}).status_code == 400
+
+    def transfer():
+        result = c.post(url, json=body)
+        assert result.is_success
+        progress = [json.loads(x) for x in result.iter_lines()]
+        assert progress[-1]["done"]
+        return Path(progress[0]["folder"]), progress[1:-1]
+
+    dest, status = transfer()
+    assert (
+        dest.parent == path and len(status) == 2 and not any(r["error"] for r in status)
+    )
+    assert [p.read_bytes() for p in dest.glob("*/*.mp4")] == [raw, raw]
+    assert not system.clouds["drive"].backend.reads
+    system.clouds["mega"].backend.offline = True
+    new, status = transfer()
+    assert dest != new and not status[0]["error"] and status[1]["error"]
+    assert len(list(new.glob("*/*.mp4"))) == 1 and not list(new.rglob("*.partial"))
+    groups["camera-1"][0][1] -= 1
+    new, status = transfer()
+    assert all(r["error"] for r in status) and not list(new.rglob("*.mp4"))
+    assert s.rows("select * from clips") == catalog
 
 
 def test_archive_dates_filters_and_local_only_batch(system):

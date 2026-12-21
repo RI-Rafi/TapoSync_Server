@@ -56,6 +56,9 @@ import Remote from "./Remote";
 import CameraArt from "./CameraArt";
 import LiveView from "./LiveView";
 import "./style.css";
+import "./recordings.css";
+import { TimeDial, SaveRecordings, clipKey, stamp } from "./RecordingTools";
+import RecordingPlayer from "./RecordingPlayer";
 import { Security, Gate, useAutoLock, Confirm } from "./Security";
 
 const nav = [
@@ -1026,99 +1029,6 @@ function ImportEvent({ cameras, close, done }) {
     </Modal>
   );
 }
-function RecordingPlayer({ clip }) {
-  const [source, setSource] = useState("");
-  const [error, setError] = useState("");
-  const [retry, reload] = useState(0);
-  const [compatible, convert] = useState(false);
-  const url =
-    "/api/media/" + clip.id + "/video" + (compatible ? "?compatible=true" : "");
-  useEffect(() => {
-    const controller = new AbortController();
-    let objectUrl = "";
-    setError("");
-    setSource("");
-    (async () => {
-      try {
-        // Read short clips once. A browser range retry can otherwise lose its
-        // backing file when retention rotates during playback.
-        const response = await fetch(url, {
-          cache: "no-store",
-          signal: controller.signal,
-        });
-        if (!response.ok)
-          throw Error(
-            (await response.json().catch(() => ({}))).detail ||
-              "The recording is unavailable. Refresh Recordings and try again.",
-          );
-        const size = Number(response.headers.get("Content-Length"));
-        if (!compatible && size > 128 * 1024 * 1024) {
-          await response.body?.cancel();
-          if (!controller.signal.aborted) setSource(url);
-          return;
-        }
-        const blob = await response.blob();
-        if (controller.signal.aborted) return;
-        if (!blob.size || (size && blob.size !== size))
-          throw Error("The recording was interrupted. Try loading it again.");
-        objectUrl = URL.createObjectURL(blob.slice(0, blob.size, "video/mp4"));
-        setSource(objectUrl);
-      } catch (e) {
-        if (!controller.signal.aborted) setError(e.message);
-      }
-    })();
-    return () => {
-      controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [url, retry]);
-  return (
-    <>
-      <div style={{ minHeight: 150 }}>
-        {source ? (
-          <video
-            key={source}
-            controls
-            autoPlay
-            playsInline
-            preload="auto"
-            src={source}
-            onError={() =>
-              compatible
-                ? setError("Unable to decode the recording. Try Save clip.")
-                : convert(true)
-            }
-            onEnded={(e) => {
-              if (
-                clip.seconds &&
-                e.currentTarget.currentTime + 1 < clip.seconds
-              )
-                setError("Playback stopped early. Try compatibility playback.");
-            }}
-          />
-        ) : (
-          !error && (
-            <p>
-              {compatible
-                ? "Preparing compatibility playback…"
-                : "Loading recording…"}
-            </p>
-          )
-        )}
-        {error && (
-          <div className="hint amber">
-            {error}
-            <button onClick={() => reload((n) => n + 1)}>Retry</button>
-          </div>
-        )}
-      </div>
-      <button style={{ marginRight: 8 }} onClick={() => convert(!compatible)}>
-        {compatible ? "Play original" : "Compatibility playback"}
-      </button>
-    </>
-  );
-}
-
 function RecordingCalendar({ cam, kind, day, choose, close }) {
   const [month, move] = useState(day.slice(0, 7)),
     [calendar, update] = useState(null),
@@ -1235,37 +1145,66 @@ function RecordingCalendar({ cam, kind, day, choose, close }) {
   );
 }
 
-function Archive({ st, save, play }) {
+function Archive({
+  st,
+  save,
+  play,
+  selected,
+  select,
+  external,
+  imported,
+  tell,
+}) {
   const [cam, set] = useState(""),
     [day, date] = useState(""),
+    [time, seek] = useState(""),
     [kind, filter] = useState(""),
     [rows, list] = useState([]),
     [pages, paginate] = useState([]),
     [calendar, showCalendar] = useState(false),
-    [selected, select] = useState([]),
+    [saving, review] = useState(false),
     [revision, reload] = useState(0),
+    [loading, wait] = useState(true),
     [error, fail] = useState("");
   const deletable = (r) => st.local && r.local && !r.pin && !r.buffered;
-  const available = rows.filter(deletable);
+  const marked = new Set(selected.map(clipKey));
+  const removable = selected.filter(deletable);
+  const all = rows.length > 0 && rows.every((r) => marked.has(clipKey(r)));
+  const hint = selected.length
+    ? "Import selected recordings into a folder on this recorder"
+    : "Import event · Add an MP4 from your device to Recordings. Select clips to copy them to a recorder folder.";
   function change(next) {
-    list([]);
-    refresh();
     paginate(next);
   }
   function choose(value) {
     date(value);
+    if (!value) seek("");
     change([]);
     showCalendar(false);
+  }
+  function at(value) {
+    if (!day && value) date(st.recorderTime.slice(0, 10));
+    seek(value);
+    change([]);
+  }
+  function toggle(items) {
+    const keys = new Set(items.map(clipKey));
+    const next = items.every((r) => marked.has(clipKey(r)))
+      ? selected.filter((r) => !keys.has(clipKey(r)))
+      : [...selected, ...items.filter((r) => !marked.has(clipKey(r)))];
+    if (next.length > 1000)
+      return tell("Import up to 1,000 recordings at a time.");
+    select(next);
   }
   const query = new URLSearchParams({
     cam,
     day,
     kind,
-    before: pages.at(-1) || "0",
+    at: time,
+    [time ? "after" : "before"]: pages.at(-1) || "0",
     tie: pages.at(-2) || "0",
   }).toString();
   function refresh() {
-    select([]);
     reload((n) => n + 1);
   }
   function remove(items) {
@@ -1281,12 +1220,25 @@ function Archive({ st, save, play }) {
         ? (st.cameras.find((c) => c.id === items[0].cam)?.name ||
             items[0].cam) +
           " · " +
-          when(items[0].start)
-        : items.length + " selected recordings";
+          stamp(items[0])
+        : items.length +
+          " selected recordings across all pages (" +
+          st.cameras
+            .filter((c) => items.some((r) => r.cam === c.id))
+            .map(
+              (c) =>
+                c.name + " × " + items.filter((r) => r.cam === c.id).length,
+            )
+            .join(", ") +
+          ")";
     save(
       "delete-local",
       { clips },
-      refresh,
+      () => {
+        const removed = new Set(items.map(clipKey));
+        select((old) => old.filter((r) => !removed.has(clipKey(r))));
+        refresh();
+      },
       "Delete the local video for " +
         target +
         " (" +
@@ -1300,31 +1252,76 @@ function Archive({ st, save, play }) {
     );
   }
   useEffect(() => {
-    // Keep the page stable while the user chooses files for deletion.
-    if (selected.length) return;
     let active = true;
-    const load = async () => {
+    let timer;
+    const abort = new AbortController();
+    wait(true);
+    async function load() {
       try {
-        const data = await api("clips?" + query);
+        const response = await fetch("/api/clips?" + query, {
+          signal: abort.signal,
+        });
+        const data = await response.json();
+        if (!response.ok)
+          throw Error(data.detail || "Unable to load recordings.");
         if (!active) return;
         fail("");
         list(data);
+        const fresh = new Map(data.map((r) => [clipKey(r), r]));
+        select((old) =>
+          old.length
+            ? old.map((item) => fresh.get(clipKey(item)) || item)
+            : old,
+        );
         if (!data.length && pages.length) change(pages.slice(0, -2));
       } catch (e) {
-        if (active) fail(e.message);
+        if (active) {
+          list([]);
+          fail(e.message);
+        }
+      } finally {
+        if (active) {
+          wait(false);
+          if (!selected.length) timer = setTimeout(load, 6000);
+        }
       }
-    };
-    load();
-    const t = setInterval(load, 6000);
+    }
+    timer = setTimeout(load, time ? 100 : 0);
     return () => {
       active = false;
-      clearInterval(t);
+      abort.abort();
+      clearTimeout(timer);
     };
-  }, [query, revision, !!selected.length]);
+  }, [query, revision, imported, !!selected.length]);
+  function openImport() {
+    if (selected.length) review(true);
+    else external();
+  }
   return (
     <>
-      <div className="filters">
+      <div className="archive-head">
+        <div className="archive-title">
+          <h1>Recordings</h1>
+          <p>Drag either hand or enter a time to find footage.</p>
+        </div>
+        <TimeDial time={time || st.recorderTime.slice(11, 16)} change={at} />
+        <div className="import-arrow">
+          <button
+            className="primary"
+            aria-label={
+              selected.length ? "Import selected recordings" : "Import event"
+            }
+            aria-describedby="import-help"
+            onClick={openImport}
+          >
+            <ArrowDownToLine />
+          </button>
+          <span role="tooltip" id="import-help">
+            {hint}
+          </span>
+        </div>
         <select
+          className="camera-select"
           aria-label="Camera"
           value={cam}
           onChange={(e) => {
@@ -1338,6 +1335,20 @@ function Archive({ st, save, play }) {
               {title(c)}
             </option>
           ))}
+        </select>
+        <select
+          className="kind-select"
+          value={kind}
+          aria-label="Filter"
+          onChange={(e) => {
+            filter(e.target.value);
+            change([]);
+          }}
+        >
+          <option value="">All recordings</option>
+          <option value="motion">Motion events</option>
+          <option value="recovered">Recovered from SD</option>
+          <option value="pin">Protected</option>
         </select>
         <button
           className="archive-date"
@@ -1354,20 +1365,41 @@ function Archive({ st, save, play }) {
             : "All dates"}
           <ChevronDown />
         </button>
-        <select
-          value={kind}
-          aria-label="Filter"
-          onChange={(e) => {
-            filter(e.target.value);
-            change([]);
-          }}
-        >
-          <option value="">All recordings</option>
-          <option value="motion">Motion events</option>
-          <option value="recovered">Recovered from SD</option>
-          <option value="pin">Protected</option>
-        </select>
+        <div className="archive-time">
+          <input
+            aria-label="Recording time"
+            title="Recorder time · hour and minute"
+            type="time"
+            step="60"
+            value={time}
+            onChange={(e) => at(e.target.value)}
+          />
+          {time && (
+            <button
+              className="icon"
+              aria-label="Clear time"
+              onClick={() => at("")}
+            >
+              <X />
+            </button>
+          )}
+        </div>
       </div>
+      {saving && (
+        <Modal name="Import recordings" onClose={() => review(false)}>
+          <SaveRecordings
+            items={selected}
+            cameras={st.cameras}
+            external={() => {
+              review(false);
+              external();
+            }}
+            close={() => review(false)}
+            bytes={bytes}
+            api={api}
+          />
+        </Modal>
+      )}
       {calendar && (
         <RecordingCalendar
           cam={cam}
@@ -1382,41 +1414,63 @@ function Archive({ st, save, play }) {
           {error}
         </div>
       )}
-      {!!available.length && (
+      {time && (
+        <small className="search-status" role="status">
+          {loading
+            ? "Finding clips…"
+            : "From " + time + " · recorder time · oldest first"}
+          {!pages.length && !loading
+            ? " · Includes up to two earlier clips"
+            : ""}
+        </small>
+      )}
+      {st.local && (!!rows.length || !!selected.length) && (
         <div
           className={"row archive-tools" + (selected.length ? " choosing" : "")}
         >
-          <button
-            className="ghost"
-            onClick={() =>
-              select(selected.length === available.length ? [] : available)
-            }
-          >
-            {selected.length === available.length ? (
-              <SquareCheck />
-            ) : (
-              <Square />
+          <div className="inline">
+            {rows.length > 0 && (
+              <button className="ghost" onClick={() => toggle(rows)}>
+                {all ? <SquareCheck /> : <Square />}
+                {all ? "Deselect page" : "Select page"}
+              </button>
             )}
-            {selected.length === available.length
-              ? "Clear selection"
-              : "Select local on page"}
-          </button>
-          {selected.length > 0 && (
+            {rows.some(deletable) && rows.some((r) => !deletable(r)) && (
+              <button
+                className="ghost"
+                onClick={() => toggle(rows.filter(deletable))}
+              >
+                {rows.filter(deletable).every((r) => marked.has(clipKey(r)))
+                  ? "Deselect local"
+                  : "Select local on page"}
+              </button>
+            )}
+          </div>
+          {!!selected.length && (
             <div className="inline">
-              {selected.length !== available.length && (
-                <button className="ghost" onClick={() => select([])}>
-                  Clear
+              <button className="ghost" onClick={() => select([])}>
+                Clear
+              </button>
+              {!!removable.length && (
+                <button
+                  className="delete-local"
+                  disabled={removable.length > 96}
+                  title="Only unprotected local copies · up to 96 at a time"
+                  onClick={() => remove(removable)}
+                >
+                  <Trash2 />
+                  Delete local ({removable.length})
                 </button>
               )}
-              <button className="delete-local" onClick={() => remove(selected)}>
-                <Trash2 />
-                Delete local ({selected.length})
+              <button className="primary" onClick={openImport}>
+                <ArrowDownToLine />
+                Import ({selected.length})
               </button>
             </div>
           )}
         </div>
       )}
-      {!rows.length && !error && (
+      {!rows.length && !error && !loading && (
         <section className="empty">
           <Film />
           <h2>No recordings here</h2>
@@ -1427,25 +1481,30 @@ function Archive({ st, save, play }) {
           )}
         </section>
       )}
-      <div className="clips">
+      <div className="clips" aria-busy={loading}>
         {rows.map((r) => (
           <section
             key={r.id}
-            className={selected.includes(r) ? "selected-clip" : ""}
+            className={marked.has(clipKey(r)) ? "selected-clip" : ""}
           >
             <button
               className="preview"
-              aria-label={"Play " + when(r.start)}
-              onClick={() => play(r)}
+              aria-label={"Play " + stamp(r)}
+              onClick={() => play({ ...r, continuous: true })}
             >
-              <img src={"/api/media/" + r.id + "/thumb"} />
+              <img
+                loading="lazy"
+                decoding="async"
+                alt=""
+                src={"/api/media/" + r.id + "/thumb"}
+              />
               <span>
                 <Play />
               </span>
             </button>
             <div className="row details">
               <div>
-                <h3>{when(r.start)}</h3>
+                <h3>{stamp(r)}</h3>
                 <small>
                   {st.cameras.find((c) => c.id === r.cam)?.name} ·{" "}
                   {Math.round(r.seconds)}s ·{" "}
@@ -1490,29 +1549,26 @@ function Archive({ st, save, play }) {
                 <Pin />
               </button>
             </div>
-            {!!deletable(r) && (
+            {st.local && (
               <div className="row clip-actions">
                 <button
                   className="ghost"
-                  aria-pressed={selected.includes(r)}
-                  onClick={() =>
-                    select(
-                      selected.includes(r)
-                        ? selected.filter((item) => item !== r)
-                        : [...selected, r],
-                    )
-                  }
+                  aria-pressed={marked.has(clipKey(r))}
+                  onClick={() => toggle([r])}
                 >
-                  {selected.includes(r) ? <SquareCheck /> : <Square />}Select
+                  {marked.has(clipKey(r)) ? <SquareCheck /> : <Square />}
+                  {marked.has(clipKey(r)) ? "Selected" : "Select"}
                 </button>
-                <button
-                  className="ghost delete-local"
-                  disabled={!!selected.length}
-                  onClick={() => remove([r])}
-                >
-                  <Trash2 />
-                  Delete local
-                </button>
+                {deletable(r) && (
+                  <button
+                    className="ghost delete-local"
+                    disabled={!!selected.length}
+                    onClick={() => remove([r])}
+                  >
+                    <Trash2 />
+                    Delete local
+                  </button>
+                )}
               </div>
             )}
           </section>
@@ -1524,13 +1580,13 @@ function Archive({ st, save, play }) {
           onClick={() => change(pages.slice(0, -2))}
         >
           <ChevronLeft />
-          Newer
+          {time ? "Earlier" : "Newer"}
         </button>
         <button
           disabled={rows.length < 96}
           onClick={() => change([...pages, rows.at(-1).id, rows.at(-1).start])}
         >
-          Older
+          {time ? "Later" : "Older"}
           <ChevronRight />
         </button>
       </div>
@@ -1952,6 +2008,8 @@ function App({ lock }) {
     [modal, edit] = useState(null),
     [clip, play] = useState(null);
   const [importing, setImport] = useState(false);
+  const [selection, mark] = useState([]);
+  const [imported, requery] = useState(0);
   const [msg, toast] = useState(""),
     [down, offline] = useState(false),
     [request, ask] = useState(null),
@@ -2123,39 +2181,35 @@ function App({ lock }) {
           </div>
         </div>
         <div className="content">
-          <div className="row heading">
-            <div>
-              <h1>{nav[page][0]}</h1>
-              <p>
-                {
-                  [
-                    cs.length +
-                      " cameras · " +
-                      online +
-                      " recording · " +
-                      cs.reduce((s, c) => s + c.total, 0).toLocaleString() +
-                      " local clips",
-                    "Configure sources, audio and retention.",
-                    "Browse recordings by date and manage local copies.",
-                    "Set the hourly transfer limit for each camera.",
-                    "Assign each camera to a linked account and manage storage limits.",
-                    "Manage recording space on this Windows host.",
-                    "Recent connectivity, recording and storage events.",
-                    "Recorder health and storage.",
-                    "Manage sign-in, trusted browsers and recording privacy.",
-                    "Manage SD gap recovery, automatic downloads and manual imports.",
-                  ][page]
-                }
-              </p>
+          {page !== 2 && (
+            <div className="row heading">
+              <div>
+                <h1>{nav[page][0]}</h1>
+                <p>
+                  {
+                    [
+                      cs.length +
+                        " cameras · " +
+                        online +
+                        " recording · " +
+                        cs.reduce((s, c) => s + c.total, 0).toLocaleString() +
+                        " local clips",
+                      "Configure sources, audio and retention.",
+                      "Browse recordings by date and manage local copies.",
+                      "Set the hourly transfer limit for each camera.",
+                      "Assign each camera to a linked account and manage storage limits.",
+                      "Manage recording space on this Windows host.",
+                      "Recent connectivity, recording and storage events.",
+                      "Recorder health and storage.",
+                      "Manage sign-in, trusted browsers and recording privacy.",
+                      "Manage SD gap recovery, automatic downloads and manual imports.",
+                    ][page]
+                  }
+                </p>
+              </div>
+              {page < 2 && add}
             </div>
-            {page < 2 && add}
-            {page === 2 && (
-              <button className="primary" onClick={() => setImport(true)}>
-                <ArrowDownToLine />
-                Import event
-              </button>
-            )}
-          </div>
+          )}
           {st.free < 0 && (
             <div className="hint amber">
               <CircleAlert />
@@ -2243,13 +2297,23 @@ function App({ lock }) {
               close={() => setImport(false)}
               done={() => {
                 setImport(false);
+                requery((n) => n + 1);
                 refresh();
                 tell("Event imported");
               }}
             />
           )}
           {page === 2 && (
-            <Archive key={String(importing)} st={st} save={save} play={play} />
+            <Archive
+              st={st}
+              save={save}
+              play={play}
+              selected={selection}
+              select={mark}
+              imported={imported}
+              external={() => setImport(true)}
+              tell={tell}
+            />
           )}
           {page === 3 && (
             <section className="panel chart expanded">
@@ -2324,19 +2388,7 @@ function App({ lock }) {
       )}
       {clip && !clip.live && (
         <Modal name="Playback" onClose={() => play(null)}>
-          <RecordingPlayer key={clip.id} clip={clip} />
-          <a
-            href={"/api/media/" + clip.id + "/video?download=true"}
-            download={
-              clip.path
-                ?.split("/")
-                .pop()
-                .replace(/\.enc$/, "") || "recording.mp4"
-            }
-          >
-            <Download />
-            Save clip
-          </a>
+          <RecordingPlayer key={clip.id} clip={clip} cameras={cs} />
         </Modal>
       )}
       {request && (

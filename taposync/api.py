@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import vault
+from . import recordings, vault
 from .buffer import Scratch
 from .engine import Engine
 from .media import BASE, FFMPEG, finish
@@ -118,6 +118,7 @@ def build(engine: Engine, lan_host=""):
     security = Access(s, lan_host)
     security.install(app)
     app.state.security = security
+    recordings.install(app, engine, security)
 
     @app.get("/api/state")
     def state(request: Request):
@@ -189,6 +190,7 @@ def build(engine: Engine, lan_host=""):
                 }
         return {
             "now": now,
+            "recorderTime": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)),
             "started": engine.started,
             "settings": cfg,
             "buffer": s.pool.snapshot(),
@@ -499,22 +501,58 @@ def build(engine: Engine, lan_host=""):
 
     @app.get("/api/clips")
     def clips(
-        cam: str = "", day: str = "", kind: str = "", before: int = 0, tie: int = 0
+        cam: str = "",
+        day: str = "",
+        kind: str = "",
+        before: int = 0,
+        tie: int = 0,
+        at: str = "",
+        after: int = 0,
+        limit: int = 96,
     ):
+        if (
+            not 1 <= limit <= 96
+            or (before and (at or after))
+            or not all(0 <= value < 2**63 for value in (before, after, tie))
+        ):
+            raise HTTPException(400, "Invalid recording cursor.")
         route, params = s.settings.route_sql()
         cond, args = archive_filter(cam, kind, day=day)
-        if before:
-            cond.append("(start<? OR (start=? AND c.id<?))")
-            args.extend([before, before, tie])
-        return s.rows(
-            f"""SELECT c.*,p.state as backup,p.provider as backup_provider,
+        query = f"""SELECT c.*,p.state as backup,p.provider as backup_provider,
             (SELECT group_concat(provider) FROM copies x WHERE x.clip=c.id AND x.state='ok') AS providers
             FROM clips c LEFT JOIN copies p
-            ON p.clip=c.id AND {route} WHERE """
-            + " AND ".join(cond)
-            + " ORDER BY start DESC,c.id DESC LIMIT 96",
-            [*params, *args],
-        )
+            ON p.clip=c.id AND {route} WHERE """ + " AND ".join(cond)
+
+        def page(extra, values, forward, count):
+            order = "ASC" if forward else "DESC"
+            return s.rows(
+                query + extra + f" ORDER BY c.start {order},c.id {order} LIMIT ?",
+                [*params, *args, *values, count],
+            )
+
+        if at:
+            if not day or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", at):
+                raise HTTPException(400, "Choose a date and time in HH:MM format.")
+            pivot = int(
+                dt.datetime.combine(
+                    dt.date.fromisoformat(day), dt.time.fromisoformat(at)
+                ).timestamp()
+            )
+        if after:
+            rows = page(" AND (c.start,c.id)>(?,?)", [after, tie], True, limit)
+        elif at:
+            # Both halves use the same filters and the server's calendar day.
+            rows = page(" AND c.start<?", [pivot], False, min(2, limit))[::-1]
+            rows += page(" AND c.start>=?", [pivot], True, limit - len(rows))
+        elif before:
+            rows = page(" AND (c.start,c.id)<(?,?)", [before, tie], False, limit)
+        else:
+            rows = page("", [], False, limit)
+        for row in rows:
+            row["wall"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%S", time.localtime(row["start"])
+            )
+        return rows
 
     @app.post("/api/delete-local")
     def delete_local(request: Request, data: DeleteLocal):
@@ -709,14 +747,26 @@ def build(engine: Engine, lan_host=""):
         kind: Literal["video", "thumb"],
         download: bool = False,
         compatible: bool = False,
+        timeline: bool = False,
+        cam: str = "",
+        start: int | None = None,
     ):
         rows = s.rows("SELECT * FROM clips c WHERE id=? AND " + available, (clip,))
         if not rows:
             raise HTTPException(404, "Recording unavailable.")
         row = rows[0]
+        if (cam and cam != row["cam"]) or (start is not None and start != row["start"]):
+            raise HTTPException(404, "Recording changed. Refresh Recordings.")
         name = Path(row["path"])
         if kind == "video":
             security.playback(request, clip, download)
+            if timeline and not download and not compatible:
+                if row["size"] > 48 * 1024**2:
+                    raise HTTPException(
+                        413, "Use the standard player for larger clips."
+                    )
+                with recordings.playback_budget:
+                    return recordings.fragment(recordings.read_clip(engine, row))
         try:
             file = s.file(row["path"])
             if kind == "thumb":
@@ -748,16 +798,8 @@ def build(engine: Engine, lan_host=""):
             pending = s.pool.held.get(row["path"])
         if pending:
             return respond(pending[1])
-        backups = s.rows(
-            """SELECT * FROM copies WHERE clip=? AND state='ok'
-            ORDER BY provider=? DESC,provider""",
-            (clip, s.settings.destination(row["cam"])),
-        )
-        for copy in backups:
-            worker = engine.clouds.get(copy["provider"])
-            if not worker or row["size"] != copy["size"]:
-                continue
-            item = {**row, **copy}
+        backups = list(recordings.backups(engine, row))
+        for worker, item in backups:
             try:
                 if name.suffix == ".enc" or (compatible and not download):
                     if compatible and not download and row["size"] > 128 * 1024**2:

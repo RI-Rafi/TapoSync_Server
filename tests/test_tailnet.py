@@ -158,8 +158,10 @@ def test_toggle_and_remote_browser_permissions(recorder, monkeypatch):
     assert remote.get("/api/security").json()["tailscale"] is None
     assert remote.get(CERT).status_code == 403
     assert remote.get("/api/remote").status_code == 403
+    assert remote.get("/api/recording-folders").status_code == 403
     for path in (
         SWITCH,
+        "/api/save-recordings",
         "/api/security/password",
         "/api/settings",
         "/api/delete-local",
