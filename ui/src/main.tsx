@@ -1432,7 +1432,10 @@ function Archive({ st, save, play }) {
                 <h3>{when(r.start)}</h3>
                 <small>
                   {st.cameras.find((c) => c.id === r.cam)?.name} ·{" "}
-                  {Math.round(r.seconds)}s{" "}
+                  {Math.round(r.seconds)}s ·{" "}
+                  <span title={r.size.toLocaleString() + " bytes"}>
+                    {bytes(r.size)}
+                  </span>
                   {r.recovered
                     ? " · Recovered from SD"
                     : r.motion
