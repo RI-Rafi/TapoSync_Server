@@ -266,6 +266,48 @@
 .security .pill {
   white-space: nowrap;
 }
+.tail-access {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #101419;
+  min-width: 0;
+}
+.tail-access .row {
+  flex-wrap: wrap;
+}
+.tail-access .inline {
+  flex-wrap: wrap;
+  color: var(--dim);
+}
+.tail-access .tail-url a {
+  background: transparent;
+  border: 0;
+  color: var(--green);
+  font-family: monospace;
+  white-space: normal;
+  padding: 4px 0;
+  user-select: all;
+}
+.tail-access summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: #c6ced9;
+}
+.tail-access details > :not(summary) {
+  margin-top: 10px;
+}
+.tail-access code {
+  display: block;
+  user-select: all;
+  color: #bad4f4;
+  font-size: 12px;
+}
+.tail-access details a {
+  white-space: normal;
+}
 .security div {
   overflow-wrap: anywhere;
 }

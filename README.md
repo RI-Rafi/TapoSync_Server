@@ -181,7 +181,18 @@ Use your Windows account password at the local Task Scheduler prompt. The task r
 
 Start that task in Task Scheduler, or reboot to test. Open http://127.0.0.1:8765 from the server. This unattended mode does not show a tray icon. Stop the task before changing between unattended and tray use, authorizing Google, updating the installation or moving files. Disable or remove the task through Task Scheduler to revert. Keep the selected recording path and PC clock stable.
 
-### Optional phone and laptop access
+### Tailscale access from a phone or laptop
+
+Tailscale access and LAN access are independent and both are off by default. Use the regular Windows Tailscale installation on the recorder and connect the other device to your tailnet. If the recorder starts before Windows sign-in, configure [Run unattended](https://tailscale.com/docs/how-to/run-unattended) in Tailscale. You can leave the TapoSync LAN launch option blank.
+
+1. On the recorder open **Security → Network exposure → Tailscale access**. Confirm with the master password. TapoSync saves this preference in the local profile. It can be switched off the same way without restarting the recorder.
+2. Wait for **Listening** and copy the HTTPS link to the other device. It uses only the recorder's verified Tailscale IPv4 address and TCP port 8443. If Tailscale is disconnected at boot, TapoSync waits and retries automatically. A changed IP produces a new URL and certificate.
+3. Expand **Verify HTTPS certificate** on the recorder. The certificate is self-signed. Before entering credentials, compare the certificate's SHA-256 fingerprint with the value on the recorder. If needed transfer the downloaded public certificate to your device over a trusted channel. Never share the private key or bypass a mismatched fingerprint.
+4. Sign in on the other device. Match its request code and Tailscale IP under **Security → Authorized browsers** on the recorder, approve it and sign in again. Remote access uses the existing browser approval and idle lock. Tailscale browsers cannot manage the recorder, delete local clips or become the password laptop.
+
+Switching off signs out Tailscale sessions. Browser approvals remain until revoked. If the link is unreachable, check that both devices are connected, the tailnet policy permits the client to reach TCP 8443 and the recorder allows incoming Tailscale connections. Keep Windows Firewall enabled. If a rule is needed, restrict it to TapoSync, the Tailscale interface and your intended client addresses. TapoSync does not configure firewall rules, port forwarding, Serve or Funnel.
+
+### Optional access over the home LAN
 
 LAN is off by default. No firewall, router or startup changes are made when you open TapoSync. Use only a trusted private network. Never port-forward this dashboard or RTSP. Keep Windows Firewall enabled.
 

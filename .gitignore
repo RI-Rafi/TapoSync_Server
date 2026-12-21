@@ -21,6 +21,8 @@
 !/tests/test_buffer.py
 !/taposync/preview.py
 !/taposync/security.py
+!/taposync/tailnet.py
+!/tests/test_tailnet.py
 !/taposync/store.py
 !/taposync/vault.py
 !/tools/Install.ps1

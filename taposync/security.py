@@ -13,10 +13,11 @@ import psutil
 from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from fastapi import HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .store import protect, reveal
+from .tailnet import SCOPE, Tailnet, tail_address
 
 PRIVATE = tuple(
     ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
@@ -111,6 +112,7 @@ class Access:
             raise ValueError("LAN requires a specific RFC 1918 address")
         self.lock = threading.RLock()
         self.sessions = {}
+        self.tailnet = Tailnet(self)
         self.played = {}
         self.rate_lock = threading.Lock()
         self.setup = ticket(s)
@@ -197,6 +199,8 @@ class Access:
         return int(self.s.get("idle", 15))
 
     def device(self, r, data):
+        if SCOPE in r.scope and not self.tailnet.accepts(r):
+            raise HTTPException(403, "Tailscale access stopped.")
         raw = r.cookies.get(DEVICE, "")
         rows = self.s.rows(
             "SELECT * FROM browsers WHERE secret=? AND ip=?",
@@ -207,7 +211,11 @@ class Access:
         else:
             raw = token()
             name = str(data.get("name", "")).strip()[:48] or (
-                "Recorder browser" if local(r) else "LAN browser"
+                "Recorder browser"
+                if local(r)
+                else "Tailscale browser"
+                if SCOPE in r.scope
+                else "LAN browser"
             )
             d = {
                 "id": secrets.token_hex(12),
@@ -293,7 +301,12 @@ class Access:
         @app.middleware("http")
         async def guard(r: Request, call_next):
             here = local(r)
-            if not here and not (
+            if SCOPE in r.scope:
+                if not self.tailnet.accepts(r):
+                    return JSONResponse(
+                        {"detail": "Unrecognized Tailscale connection."}, 403
+                    )
+            elif not here and not (
                 self.lan
                 and r.url.scheme == "https"
                 and r.url.hostname == self.lan
@@ -432,6 +445,8 @@ class Access:
                 "SELECT id,name,ip,status,seen FROM browsers ORDER BY seen DESC"
             )
             selected = s.get("change_device", "")
+            for device in devices:
+                device["tailscale"] = tail_address(device["ip"])
             return {
                 "email": json.loads(s.get("owner"))["email"],
                 "idle": self.idle(),
@@ -447,11 +462,27 @@ class Access:
                 ),
                 "devices": devices if here else [],
                 "lan": self.lan,
+                "tailscale": self.tailnet.status() if here else None,
                 "ports": listeners() if here else [],
                 "audit": s.rows("SELECT * FROM audit ORDER BY id DESC LIMIT 120")
                 if here
                 else [],
             }
+
+        @app.get("/api/security/tailscale-certificate")
+        def tailscale_certificate(request: Request):
+            machine_only(request)
+            with self.lock:
+                site = self.tailnet.current
+                if not site or not site.ready():
+                    raise HTTPException(409, "Tailscale HTTPS is not listening.")
+                return Response(
+                    site.cert,
+                    media_type="application/pkix-cert",
+                    headers={
+                        "Content-Disposition": 'attachment; filename="TapoSync-Tailscale.cer"'
+                    },
+                )
 
         @app.post("/api/security/{action}")
         def manage(action: str, request: Request, data: dict):
@@ -471,6 +502,14 @@ class Access:
                     s.set("owner", json.dumps(owner))
                     self.sessions.clear()
                     self.audit(request, "Password changed. All sessions closed.")
+                elif action == "tailscale" and isinstance(data.get("enabled"), bool):
+                    self.tailnet.configure(data["enabled"])
+                    self.audit(
+                        request,
+                        "Tailscale access enabled"
+                        if data["enabled"]
+                        else "Tailscale access disabled",
+                    )
                 elif action == "idle" and data.get("minutes") in [1, 5, 10, 15, 30, 60]:
                     s.set("idle", int(data["minutes"]))
                     self.audit(request, "Lock timer updated")

@@ -23,6 +23,7 @@ import {
   Network,
   HardDrive,
   Smartphone,
+  Copy,
 } from "lucide-react";
 import "./security.css";
 
@@ -298,6 +299,7 @@ const actions = {
   encryption: "Update recording encryption",
   export: "Back up recovery key",
   idle: "Change lock timer",
+  tailscale: "Change Tailscale access",
   settings: "Apply storage settings",
   cameras: "Save camera settings",
   pin: "Change clip protection",
@@ -419,6 +421,83 @@ export function Confirm({ request, close, api, tell, lock }) {
     </div>
   );
 }
+function TailscaleAccess({ network, change }) {
+  const [copied, setCopied] = useState("");
+  const { enabled, url, status, fingerprint } = network;
+  async function copyUrl() {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(url);
+    } catch {
+      setCopied("manual");
+    }
+  }
+  return (
+    <div className="tail-access">
+      <label className="row toggle">
+        <b>Tailscale access</b>
+        <span className="inline">
+          {enabled ? "On" : "Off"}
+          <input
+            role="switch"
+            type="checkbox"
+            aria-label="Tailscale access"
+            checked={enabled}
+            onChange={() =>
+              change(
+                "tailscale",
+                { enabled: !enabled },
+                enabled
+                  ? "Close the Tailscale listener and sign out its browsers? Approved browsers will stay on the list."
+                  : "Allow HTTPS sign-in on this recorder’s Tailscale IPv4 address, port 8443? Devices with network access still need your login and browser approval. The setting persists across restarts. LAN access stays unchanged.",
+              )
+            }
+          />
+        </span>
+      </label>
+      <small role="status" className={url ? "green" : enabled ? "amber" : ""}>
+        {enabled
+          ? status
+          : "Connect from your other devices using Tailscale. LAN access is independent."}
+      </small>
+      {url && (
+        <>
+          <div className="inline tail-url">
+            <a href={url} target="_blank" rel="noreferrer">
+              {url}
+            </a>
+            <button className="ghost" onClick={copyUrl}>
+              {copied === url ? <Check /> : <Copy />}
+              {copied === url
+                ? "Copied"
+                : copied === "manual"
+                  ? "Select the link to copy"
+                  : "Copy link"}
+            </button>
+          </div>
+          <small>
+            Open this link on a device connected to your tailnet. Verify the
+            self-signed certificate before signing in. Match the request code
+            under Authorized browsers below, approve it here, then sign in
+            again.
+          </small>
+          <details>
+            <summary>Verify HTTPS certificate</summary>
+            <small>
+              Compare this SHA-256 fingerprint with the certificate on your
+              other device. If it differs, stop before entering your password.
+            </small>
+            <code>{fingerprint.match(/../g).join(":")}</code>
+            <a href="/api/security/tailscale-certificate" download>
+              <Download /> Download public certificate
+            </a>
+          </details>
+        </>
+      )}
+    </div>
+  );
+}
+
 export function Security({ api, save, lock }) {
   const [sec, set] = useState(null),
     [error, fail] = useState(""),
@@ -598,8 +677,9 @@ export function Security({ api, save, lock }) {
             <small>
               {sec.lan
                 ? "LAN sign-in requires HTTPS, a private source address, and browser approval."
-                : "Only this recorder can open the dashboard. LAN access requires an explicit launch option."}
+                : "LAN access requires an explicit launch option."}
             </small>
+            <TailscaleAccess network={sec.tailscale} change={doIt} />
             {sec.ports === null ? (
               <p>Windows did not provide listener information.</p>
             ) : sec.ports.length ? (
@@ -616,7 +696,9 @@ export function Security({ api, save, lock }) {
                       ? "This laptop"
                       : p.address === sec.lan
                         ? "Private LAN"
-                        : "Check binding"}
+                        : p.address === sec.tailscale.ip
+                          ? "Tailscale"
+                          : "Check binding"}
                   </span>
                 </div>
               ))
@@ -657,6 +739,7 @@ export function Security({ api, save, lock }) {
                     {d.name} {d.id === sec.current ? " · This browser" : ""}
                   </b>
                   <small>
+                    {d.tailscale && "Tailscale · "}
                     {d.ip} · {d.status} · {d.id.slice(-6)} · {time(d.seen)}
                   </small>
                 </div>
@@ -665,6 +748,7 @@ export function Security({ api, save, lock }) {
                     <span className="pill green">Password laptop</span>
                   ) : (
                     d.status === "approved" &&
+                    !d.tailscale &&
                     d.ip !== "127.0.0.1" && (
                       <button
                         onClick={() =>

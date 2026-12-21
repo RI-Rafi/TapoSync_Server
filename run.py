@@ -16,21 +16,25 @@ from taposync.api import build
 from taposync.engine import Engine, spawn
 from taposync.security import private, ticket
 from taposync.store import Store
+from taposync.tailnet import PORT, tail_address
 
 URL = "http://127.0.0.1:8765"
 
 
-def certificate(home, ip):
+def certificate(home, ip, *, tailscale=False):
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives import serialization as ser
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.x509.oid import NameOID
 
-    cert = home / "lan.pem"
-    key = home / "lan-key.pem"
+    name = "tailscale" if tailscale else "lan"
+    cert = home / f"{name}.pem"
+    key = home / f"{name}-key.pem"
     addr = ipaddress.IPv4Address(ip)
-    if not private(ip):
+    if tailscale and not tail_address(ip):
+        raise ValueError("Expected a Tailscale IPv4 address")
+    if not tailscale and not private(ip):
         raise ValueError("Expected a private LAN interface address")
     today = dt.datetime.now(dt.UTC)
     if cert.exists() and key.exists():
@@ -46,7 +50,8 @@ def certificate(home, ip):
         ):
             return str(cert), str(key)
     secret = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "TapoSync LAN")])
+    label = "TapoSync Tailscale" if tailscale else "TapoSync LAN"
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, label)])
     value = (
         x509.CertificateBuilder()
         .subject_name(name)
@@ -65,6 +70,30 @@ def certificate(home, ip):
     )
     cert.write_bytes(value.public_bytes(ser.Encoding.PEM))
     return str(cert), str(key)
+
+
+def tailscale_server(home, endpoint):
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding
+
+    cert, key = certificate(home, endpoint.ip, tailscale=True)
+    public = x509.load_pem_x509_certificate(Path(cert).read_bytes()).public_bytes(
+        Encoding.DER
+    )
+    config = uvicorn.Config(
+        endpoint,
+        host=endpoint.ip,
+        port=PORT,
+        ssl_certfile=cert,
+        ssl_keyfile=key,
+        access_log=False,
+        log_config=None,
+        proxy_headers=False,
+        ws="none",
+        lifespan="off",
+        timeout_graceful_shutdown=2,
+    )
+    return uvicorn.Server(config), public
 
 
 def icon_image():
@@ -173,6 +202,13 @@ def main():
                         return
 
         spawn(serve_lan)
+    tailnet = app.state.security.tailnet
+    monitor = spawn(
+        tailnet.run,
+        app,
+        lambda endpoint: tailscale_server(s.home, endpoint),
+        engine.shutdown,
+    )
     try:
         if args.headless:
             spawn(wait_for_update)
@@ -218,7 +254,10 @@ def main():
     finally:
         if lan:
             lan.should_exit = True
+        engine.shutdown.set()
+        tailnet.wake.set()
         engine.stop()
+        monitor.join(timeout=6)
 
 
 if __name__ == "__main__":
