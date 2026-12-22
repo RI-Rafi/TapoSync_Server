@@ -1,10 +1,12 @@
 """One authenticated, loopback-only rclone process. No sync or directory purge."""
 
 import json
+import math
 import os
 import secrets
 import socket
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import PurePosixPath
@@ -12,6 +14,7 @@ from urllib.parse import quote
 
 import httpx
 
+from .cloud_policy import TPS, Pace, record
 from .media import BASE
 from .store import GB, reveal
 
@@ -46,6 +49,10 @@ class Remote:
                 "--drive-use-trash=false",
                 "--mega-hard-delete",
                 "--immutable",
+                "--tpslimit",
+                str(TPS.get(provider, 0)),
+                "--tpslimit-burst",
+                "1",
                 "--timeout",
                 "40s",
                 "--contimeout",
@@ -163,6 +170,7 @@ class Remote:
             self.call("deletefile", fs=self.fs, remote=row["remote"])
             if self.stat(row["remote"]) is not None:
                 raise ValueError("Cloud deletion not confirmed")
+        return meta is not None
 
 
 class Cloud:
@@ -174,6 +182,147 @@ class Cloud:
         self.refresh = 0
         self.free = None
         self.next_scan = 0
+        self.prefer_upload = False
+        self.queue_lock = threading.Lock()
+        self.pace = Pace(store, provider) if provider else None
+
+    def pending(self, p, cfg, cams, now, *, count=False, before=None):
+        """Use the same eligibility predicate for scheduling and dashboard counts."""
+        eligible = []
+        params = [p, self.s.upload_from(p)]
+        for cid, cam in cams.items():
+            if cfg.destination(cid) != p or cam.mode == "off":
+                continue
+            eligible.append("(c.cam=? AND c.start>? AND (c.motion>0 OR c.start>?))")
+            threshold = now - cam.ordinary_seconds() if cam.mode != "motion" else None
+            params.extend((cid, now - cam.days * 86400, threshold))
+        if not eligible:
+            return 0 if count else []
+        query = (
+            """ FROM clips c LEFT JOIN copies p ON p.clip=c.id AND p.provider=?
+            WHERE c.start>=? AND (c.local=1 OR c.buffered=1)
+            AND (p.state IS NULL OR p.state='retry') AND ("""
+            + " OR ".join(eligible)
+            + ")"
+        )
+        if before is not None:
+            query += " AND c.start<?"
+            params.append(before)
+        if count:
+            return self.s.rows("SELECT count(*) AS n" + query, params)[0]["n"]
+        limit = cfg.account(p)
+        capacity = (limit.cloud_gb - limit.cloud_reserve) * GB
+        return self.s.rows(
+            "SELECT c.*,p.attempt"
+            + query
+            + " AND (p.retry IS NULL OR p.retry<=?) ORDER BY c.size>?,c.buffered DESC,c.start DESC LIMIT 1",
+            (*params, now, capacity),
+        )
+
+    def rotation_candidates(self, p):
+        # Usually the first clip suffices. Avoid loading the entire archive
+        # for every deletion, and never hold the database mutex over I/O.
+        start, clip = -1, 0
+        while True:
+            rows = self.s.rows(
+                """SELECT c.*,p.remote,p.identity,p.size AS remote_size FROM clips c JOIN copies p
+                ON p.clip=c.id WHERE p.provider=? AND p.state='ok' AND c.pin=0
+                AND (c.start,c.id)>(?,?) ORDER BY c.start,c.id LIMIT 64""",
+                (p, start, clip),
+            )
+            yield from rows
+            if len(rows) < 64:
+                return
+            start, clip = rows[-1]["start"], rows[-1]["id"]
+
+    def snapshot(self):
+        p, s = self.provider, self.s
+        totals = s.rows(
+            "SELECT uploads,bytes,deletions,failures FROM cloud_daily WHERE provider=? AND day=?",
+            (p, time.strftime("%Y-%m-%d")),
+        )
+        now = int(time.time())
+        snapshot = {
+            **self.state,
+            "today": totals[0] if totals else {},
+            "queue": self.pending(p, s.settings, s.cameras(), now, count=True),
+            "uploadFrom": s.upload_from(p),
+            "interval": round(self.pace.interval, 1),
+            "retryAt": self.pace.until if self.pace.until > now else 0,
+        }
+        if snapshot["retryAt"]:
+            snapshot["status"] = self.pace.reason
+        return snapshot
+
+    def clear_queue(self):
+        """Skip older footage for this provider, even across restart and late SD imports."""
+        s, p = self.s, self.provider
+        with s.cloud_guard, self.queue_lock:
+            cutoff = math.ceil(time.time())
+            cfg, cams = s.settings, s.cameras()
+            # Persist RAM-only clips before making the cutoff durable. Release
+            # the archive guard between spills so capture can continue.
+            while True:
+                with s.guard:
+                    paths = s.rows(
+                        "SELECT cam,path FROM clips WHERE buffered=1 AND start<?",
+                        (cutoff,),
+                    )
+                    pending = [
+                        r["path"] for r in paths if cfg.destination(r["cam"]) == p
+                    ]
+                    if not pending:
+                        skipped = self._commit_cutoff(cfg, cams, cutoff)
+                        break
+                    if pending[0] not in s.pool.held:
+                        raise OSError("Buffer unavailable")
+                    s.pool.spill(pending[0])
+        s.pool.wake[p].set()
+        s.log(
+            "settings",
+            f"{p} · Skipped {skipped} queued uploads. Local retention still applies.",
+        )
+        return skipped
+
+    def _commit_cutoff(self, cfg, cams, cutoff):
+        # Caller holds the archive guard from the last buffer check through commit.
+        s, p = self.s, self.provider
+        with s.mutex, s.db as db:
+            skipped = self.pending(
+                p, cfg, cams, int(time.time()), count=True, before=cutoff
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO config VALUES(?,?)",
+                ("upload-from:" + p, cutoff),
+            )
+            db.execute(
+                """DELETE FROM copies WHERE provider=? AND state='retry'
+                AND clip IN (SELECT id FROM clips WHERE start<?)""",
+                (p, cutoff),
+            )
+            for cid in cams:
+                if cfg.destination(cid) == p:
+                    db.execute(
+                        """UPDATE clips SET fallback=0 WHERE cam=? AND start<? AND fallback=1
+                        AND NOT EXISTS(SELECT 1 FROM copies WHERE provider=? AND clip=clips.id AND state='ok')""",
+                        (cid, cutoff, p),
+                    )
+        return skipped
+
+    def step(self):
+        """The worker loop may wake early for new clips or a queue reset."""
+        delay = self.pace.delay()
+        if delay > 0 and self.s.settings.active(self.provider, self.s.cameras()):
+            return min(delay, 5)
+        try:
+            return self.tick()
+        except Exception as exc:
+            if not self.pace.failed(exc):
+                raise
+            self.refresh = 0
+            self.state["status"] = self.pace.reason
+            self.s.pool.maintain(failed=self.provider)
+            return 5
 
     def close(self):
         if self.backend:
@@ -242,37 +391,20 @@ class Cloud:
             "last": s.get("uploaded:" + p, 0),
         }
         # Keep only one candidate in Python even after a long outage.
-        eligible = []
-        params = [p, now]
-        for cid, cam in cams.items():
-            if cfg.destination(cid) != p or cam.mode == "off":
-                continue
-            eligible.append("(c.cam=? AND c.start>? AND (c.motion>0 OR c.start>?))")
-            threshold = now - cam.ordinary_seconds() if cam.mode != "motion" else None
-            params.extend((cid, now - cam.days * 86400, threshold))
-        if not eligible:
-            return 5
-        queue = s.rows(
-            """SELECT c.*,p.attempt,count(*) OVER () AS waiting FROM clips c LEFT JOIN copies p ON
-           p.clip=c.id AND p.provider=? WHERE (local=1 OR buffered=1) AND (p.state IS NULL OR
-           (p.state='retry' AND p.retry<=?)) AND ("""
-            + " OR ".join(eligible)
-            + ") ORDER BY c.buffered DESC,c.start DESC LIMIT 1",
-            params,
-        )
-        self.state["queue"] = queue[0]["waiting"] if queue else 0
+        cutoff = s.upload_from(p)
+        queue = self.pending(p, cfg, cams, now)
         needed = queue[0]["size"] if queue else 0
         can_fit = needed <= (limit.cloud_gb - limit.cloud_reserve) * GB
-        if limit.purge and (headroom < needed or now >= self.next_scan):
+        # Alternate catch-up uploads with expiration cleanup when space allows.
+        prioritize = self.prefer_upload and queue and headroom >= needed
+        if (
+            limit.purge
+            and not prioritize
+            and (headroom < needed or now >= self.next_scan)
+        ):
             # Oldest day first, then oldest clip. Stop as soon as there is
             # enough room so a nearly full account never loses an entire day.
-            rows = s.rows(
-                """SELECT c.*,p.remote,p.identity,p.size AS remote_size FROM clips c JOIN copies p
-                ON p.clip=c.id WHERE p.provider=? AND p.state='ok' AND c.pin=0
-                ORDER BY c.start,c.id""",
-                (p,),
-            )
-            for r in rows:
+            for r in self.rotation_candidates(p):
                 cam = cams[r["cam"]]
                 if cfg.destination(r["cam"]) != p or cam.mode == "off":
                     continue
@@ -295,20 +427,31 @@ class Cloud:
                 ):
                     raise ValueError("Unmanaged object")
                 with s.cloud_guard:
+                    if s.upload_from(p) != cutoff or s.settings != cfg:
+                        return 0.2
                     if (
-                        s.settings != cfg
+                        s.settings.destination(r["cam"]) != p
                         or s.cameras()[r["cam"]] != cam
                         or not s.rows(
                             "SELECT 1 FROM clips WHERE id=? AND pin=0", (r["id"],)
                         )
                     ):
                         continue
-                    self.backend.remove(r)
-                    s.run(
-                        "UPDATE copies SET state='expired' WHERE clip=? AND provider=?",
-                        (r["id"], p),
-                    )
-                self.free += r["size"]
+                    removed = self.backend.remove(r)
+                    with s.mutex, s.db as db:
+                        db.execute(
+                            "UPDATE copies SET state='expired' WHERE clip=? AND provider=?",
+                            (r["id"], p),
+                        )
+                        if removed is not False:
+                            record(db, p, deletions=1)
+                if self.pace:
+                    self.pace.success()
+                if removed is not False:
+                    self.free += r["size"]
+                else:
+                    self.refresh = 0
+                self.prefer_upload = True
                 self.refresh = min(self.refresh, now + 5)
                 self.next_scan = 0
                 return 0.2
@@ -328,15 +471,20 @@ class Cloud:
             self.state["status"] = "Quota reached"
             return 15
         r = queue[0]
+        self.prefer_upload = False
         if s.settings != cfg or s.cameras()[r["cam"]] != cams[r["cam"]]:
             return 1
         remote = self.path(r)
         # A local copy can be removed after the queue query. Reserve only the
         # chosen clip, without holding the archive lock over a network call.
-        with s.guard:
-            if r["id"] in s.uploading or not s.rows(
-                "SELECT 1 FROM clips WHERE id=? AND path=? AND (local=1 OR buffered=1)",
-                (r["id"], r["path"]),
+        with self.queue_lock, s.guard:
+            if (
+                r["start"] < s.upload_from(p)
+                or r["id"] in s.uploading
+                or not s.rows(
+                    "SELECT 1 FROM clips WHERE id=? AND path=? AND (local=1 OR buffered=1)",
+                    (r["id"], r["path"]),
+                )
             ):
                 return 0.2
             s.uploading.add(r["id"])
@@ -353,24 +501,26 @@ class Cloud:
             if not identity:
                 raise ValueError("Missing cloud identity")
             # Commit proof of the cloud copy before freeing any fallback.
-            with s.guard, s.mutex, s.db as db:
+            with self.queue_lock, s.guard, s.mutex, s.db as db:
                 db.execute(
                     """INSERT OR REPLACE INTO copies(clip,provider,remote,identity,size,state)
                     VALUES(?,?,?,?,?,'ok')""",
                     (r["id"], p, remote, identity, r["size"]),
                 )
                 db.execute("UPDATE clips SET buffered=0 WHERE id=?", (r["id"],))
+                record(db, p, uploads=1, size=r["size"])
             with s.guard:
                 s.pool.drop(r["path"])
                 if r["fallback"]:
                     self.release_fallback(r, p)
             self.free -= r["size"]
+            if self.pace:
+                self.pace.success()
             s.set("uploaded:" + p, now)
             s.pool.unavailable.discard(p)
             self.state.update(
                 status="Connected",
                 last=now,
-                queue=r["waiting"] - 1,
                 used=used + r["size"],
                 free=self.free,
             )
@@ -385,7 +535,7 @@ class Cloud:
             attempt = (r["attempt"] or 0) + 1
             s.run(
                 """INSERT OR REPLACE INTO copies(clip,provider,remote,size,state,attempt,retry)
-                VALUES(?,?,?,?,'retry',?,?)""",
+                SELECT ?,?,?,?, 'retry',?,? WHERE ?>=coalesce((SELECT v FROM config WHERE k=?),0)""",
                 (
                     r["id"],
                     p,
@@ -393,6 +543,8 @@ class Cloud:
                     r["size"],
                     attempt,
                     now + min(900, 5 * 2 ** min(8, attempt)),
+                    r["start"],
+                    "upload-from:" + p,
                 ),
             )
             raise

@@ -18,6 +18,7 @@
 !/taposync/exports.py
 !/tests/test_exports.py
 !/taposync/cloud.py
+!/taposync/cloud_policy.py
 !/taposync/engine.py
 !/taposync/media.py
 !/taposync/buffer.py

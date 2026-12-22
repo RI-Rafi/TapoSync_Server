@@ -305,6 +305,7 @@ const actions = {
   cameras: "Save camera settings",
   pin: "Change clip protection",
   "delete-local": "Delete local video",
+  "clear-queue": "Clear upload queue",
   automatic: "Confirm automatic downloads",
   remote: "Enable Remote Tapo",
   link: "Connect cloud account",
@@ -345,6 +346,15 @@ export function Confirm({ request, close, api, tell, lock }) {
       }
       if (changing) {
         lock();
+        return;
+      }
+      if (action === "clear-queue") {
+        close(true);
+        tell(
+          "Queue cleared · " +
+            result.skipped +
+            " skipped. Existing files kept.",
+        );
         return;
       }
       if (action === "delete-local") {

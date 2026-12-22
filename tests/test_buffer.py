@@ -13,7 +13,8 @@ from fastapi.testclient import TestClient
 from taposync import vault
 from taposync.api import build
 from taposync.buffer import MB, Scratch
-from taposync.cloud import Remote
+from taposync.cloud import Cloud, Remote
+from taposync.cloud_policy import classify
 from taposync.engine import Engine
 from taposync.media import ffmpeg, finish, publish, remux, segment
 from taposync.relay import Clip, Trial, verify
@@ -107,6 +108,194 @@ def insert(s, age=90, cam="camera-1", data=b"payload", *, start=None):
     out.parent.mkdir(exist_ok=True, parents=True)
     publish(s, cam, s.cameras()[cam], rel, out, start, 20, False, True, data)
     return s.rows("select * from clips where path=?", (rel,))[0]
+
+
+def test_clear_preserves_local_and_other_drive(system):
+    s = system.s
+    drive = system.clouds["drive"]
+    original = insert(s, 800)
+    drive.tick()
+    saved = dict(drive.backend.objects)
+    retry = insert(s, 300)
+    s.pool.spill(retry["path"])
+    s.run(
+        "INSERT INTO copies(clip,provider,state,retry) VALUES(?, 'drive','retry',?)",
+        (retry["id"], int(time.time()) + 500),
+    )
+    ram = insert(s, 120)
+    other = insert(s, 90, "camera-2")
+    c = client(system)
+    path = "/api/clear-queue/drive"
+    assert c.post(path, json={"confirmPassword": "wrong"}).status_code == 401
+    assert c.get("/api/state").json()["clouds"]["drive"]["queue"] == 2
+    confirm = {"confirmPassword": "test only long passphrase"}
+    assert c.post(path, json=confirm).json()["skipped"] == 2
+    assert c.post("/api/clear-queue/other", json=confirm).status_code == 422
+    assert s.upload_from("drive") and not s.upload_from("mega")
+    assert drive.backend.objects == saved
+    assert s.rows("SELECT clip,state FROM copies") == [
+        {"clip": original["id"], "state": "ok"}
+    ]
+    assert other["path"] in s.pool.held
+    old_sd = insert(s, 400)
+    for r in [ram, retry, old_sd]:
+        assert s.file(r["path"]).read_bytes() == b"payload"
+        assert s.rows(
+            "select local,fallback,buffered from clips where id=?", (r["id"],)
+        ) == [{"local": 1, "fallback": 0, "buffered": 0}]
+    assert c.get("/api/state").json()["clouds"]["mega"]["queue"] == 1
+    worker = Cloud(s, "drive")
+    worker.backend = drive.backend
+    assert worker.snapshot()["queue"] == 0
+    new = insert(s, start=s.upload_from("drive") + 1)
+    worker.step()
+    assert worker.path(new) in drive.backend.objects
+    assert worker.snapshot()["queue"] == 0
+    assert worker.snapshot()["today"]["uploads"] == 2
+
+
+def test_clear_during_upload_and_disk_failure(system, monkeypatch):
+    s = system.s
+    worker = system.clouds["drive"]
+    clip = insert(s)
+    with monkeypatch.context() as m:
+
+        def failed(*a):
+            raise OSError("disk full")
+
+        m.setattr("taposync.buffer.atomic_write", failed)
+        with pytest.raises(OSError):
+            worker.clear_queue()
+        assert not s.upload_from("drive") and clip["path"] in s.pool.held
+    upload = worker.backend.upload_buffer
+
+    def clear_during_transfer(*args):
+        assert worker.clear_queue() == 1
+        return upload(*args)
+
+    monkeypatch.setattr(worker.backend, "upload_buffer", clear_during_transfer)
+    worker.step()
+    assert s.file(clip["path"]).read_bytes() == b"payload"
+    assert worker.snapshot()["queue"] == 0
+    assert worker.snapshot()["today"]["uploads"] == 1
+
+
+@pytest.mark.parametrize(
+    ("provider", "message", "expected"),
+    [
+        ("drive", "googleapi: Error 403: userRateLimitExceeded", "Rate limited"),
+        ("drive", "googleapi: Error 403: storageQuotaExceeded", "Storage full"),
+        ("drive", "Error 403: insufficientPermissions", ""),
+        ("mega", "MEGA: Rate limit reached", "Rate limited"),
+        ("mega", "Request over quota", "Transfer quota"),
+        ("mega", "Try again", "Rate limited"),
+    ],
+)
+def test_rclone_rate_signals(provider, message, expected):
+    response = httpx.Response(
+        500, json={"error": message}, request=httpx.Request("POST", "http://localhost")
+    )
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        response.raise_for_status()
+    assert classify(provider, error.value) == (expected, 0)
+
+
+def test_automatic_backoff_restart_and_daily_statistics(system, monkeypatch):
+    s = system.s
+    drive = system.clouds["drive"]
+    insert(s, 90)
+    insert(s, 60)
+    insert(s, 60, "camera-2")
+
+    def rejected(*a):
+        httpx.Response(
+            429,
+            headers={"retry-after": "120"},
+            request=httpx.Request("POST", "http://localhost"),
+        ).raise_for_status()
+
+    with monkeypatch.context() as m:
+        m.setattr(drive.backend, "upload_buffer", rejected)
+        drive.step()
+    status = drive.snapshot()
+    assert status["retryAt"] >= int(time.time()) + 120 and status["queue"] == 2
+    assert status["status"] == "Rate limited" and status["today"]["failures"] == 1
+    system.clouds["mega"].step()
+    assert system.clouds["mega"].snapshot()["today"]["uploads"] == 1
+    reboot = Cloud(s, "drive")
+    reboot.backend = drive.backend
+    assert reboot.step() > 0 and not drive.backend.objects
+    monkeypatch.setattr(time, "time", lambda: status["retryAt"] + 1)
+    reboot.step()
+    assert reboot.snapshot()["retryAt"] == 0 and len(drive.backend.objects) == 1
+    assert reboot.pace.interval > reboot.pace.base
+    assert reboot.step() > 0 and len(drive.backend.objects) == 1
+    reboot.pace.next_slot = 0
+    reboot.step()
+    assert len(drive.backend.objects) == 2
+    assert reboot.snapshot()["today"] == {
+        "uploads": 2,
+        "deletions": 0,
+        "bytes": 14,
+        "failures": 1,
+    }
+    s.run("update cloud_daily set day='2001-01-01'")
+    assert reboot.snapshot()["today"] == {}
+    s.settings.accounts["drive"] = s.settings.account("drive")
+    s.settings.accounts["drive"].purge = True
+    reboot.pace.next_slot = 0
+    reboot.free = 0
+    insert(s, 10)
+    reboot.step()
+    assert reboot.snapshot()["today"] == {
+        "uploads": 0,
+        "deletions": 1,
+        "bytes": 0,
+        "failures": 0,
+    }
+
+
+def test_cleanup_alternates_with_uploads_and_obeys_cooldown(system, monkeypatch):
+    s = system.s
+    worker = system.clouds["drive"]
+    s.settings.accounts["drive"] = s.settings.account("drive")
+    s.settings.accounts["drive"].purge = True
+    for age in (600, 500):
+        insert(s, age)
+        worker.tick()
+    s.run("UPDATE clips SET start=start-604800")
+    worker.next_scan = 0
+    new = insert(s)
+    with monkeypatch.context() as m:
+
+        def limited(*a):
+            raise ValueError("googleapi: Error 403: rateLimitExceeded")
+
+        m.setattr(worker.backend, "remove", limited)
+        worker.pace.next_slot = 0
+        worker.step()
+        assert worker.snapshot()["status"] == "Rate limited"
+        assert worker.snapshot()["today"]["deletions"] == 0
+    worker.step()
+    assert not worker.backend.removed
+    worker.pace.until = 0
+    worker.step()
+    assert len(worker.backend.removed) == 1
+    worker.pace.next_slot = 0
+    worker.step()
+    assert worker.path(new) in worker.backend.objects
+    assert len(worker.backend.removed) == 1
+
+
+def test_large_file_does_not_block_other_uploads(system):
+    s = system.s
+    w = system.clouds["drive"]
+    small = insert(s, 100)
+    large = insert(s, 60)
+    s.run("UPDATE clips SET size=? WHERE id=?", (25 * GB, large["id"]))
+    w.step()
+    assert w.path(small) in w.backend.objects
+    assert w.snapshot()["queue"] == 1
 
 
 def delete_request(*clips):

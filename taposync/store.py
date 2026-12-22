@@ -161,6 +161,9 @@ class Store:
               clip INTEGER,provider TEXT,remote TEXT,identity TEXT,size INTEGER,
               state TEXT,attempt INTEGER DEFAULT 0,retry INTEGER DEFAULT 0,
               PRIMARY KEY(clip,provider));
+            CREATE TABLE IF NOT EXISTS cloud_daily(
+              provider TEXT PRIMARY KEY,day TEXT,uploads INTEGER,bytes INTEGER,
+              deletions INTEGER,failures INTEGER);
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,ts INTEGER,cam TEXT,kind TEXT,msg TEXT);
             CREATE TABLE IF NOT EXISTS sd_saved(cam TEXT,start INTEGER,PRIMARY KEY(cam,start));
             CREATE TABLE IF NOT EXISTS sd_gaps(
@@ -215,6 +218,9 @@ class Store:
     def get(self, key, default=None):
         r = self.rows("SELECT v FROM config WHERE k=?", (key,))
         return r[0]["v"] if r else default
+
+    def upload_from(self, provider):
+        return self.get("upload-from:" + provider, 0)
 
     def set(self, key, val):
         self.run("INSERT OR REPLACE INTO config VALUES(?,?)", (key, val))
@@ -337,6 +343,7 @@ class Store:
             oldest = min(c.days for c in cams.values()) * DAY
             # Before expiry, evict cloud-verified or local-only clips first.
             route, params = cfg.route_sql()
+            cutoffs = {p: self.upload_from(p) for p in ("drive", "mega")}
             rows = self.rows(
                 f"""SELECT c.*,coalesce(p.state,'') as backup FROM clips c
                 LEFT JOIN copies p ON c.id=p.clip AND {route}
@@ -367,8 +374,10 @@ class Store:
                 cam = cams[row["cam"]]
                 if used <= target and row["start"] + cam.days * DAY > now:
                     continue
+                provider = cfg.destination(row["cam"])
                 if (
-                    cfg.destination(row["cam"]) != "none"
+                    provider != "none"
+                    and row["start"] >= cutoffs[provider]
                     and cam.needs_cloud(row, now)
                     and row["backup"] not in ("ok", "expired")
                 ):

@@ -158,9 +158,21 @@ For each provider, open **Cloud backup → Manage account**, enable **Automatic 
 
 Under **Cloud backup**, give both cameras the same destination to share one account, or select Google Drive for one and MEGA for the other. **Manage account** selects the account to connect or configure. **Default destination** applies to cameras without an override. Choose **No cloud** for a camera to pause its uploads. Local only mode also disables uploads. Each provider has a separate limit, reserve, cleanup switch and retry queue. A reassignment can upload existing eligible footage to the new account. Copies on the previously assigned account are left alone while unassigned.
 
-For Google the suggested limit is 15 GB and for MEGA it is 20 GB. Both default to a 2 GB reserve. Other account usage can shorten coverage. The app queries free space. With cloud cleanup disabled, new uploads pause at the reserve. The queue prioritizes recent clips after an outage. On extreme disk pressure the server can evict unprotected, unuploaded clips after exhausting other options. The activity log records this. Thumbnails, incomplete files and database space are additional overhead.
+For Google the suggested limit is 15 GB and for MEGA it is 20 GB. Both default to a 2 GB reserve. The cloud bar shows the configured limit minus that reserve. Other account usage can shorten coverage. The app queries free space. With cloud cleanup disabled, new uploads pause at the reserve. The queue prioritizes recent clips after an outage. On extreme disk pressure the server can evict unprotected, unuploaded clips after exhausting other options. The activity log records this. Thumbnails, incomplete files and database space are additional overhead.
+
+### Upload queues
+
+Each linked provider has a separate queue and daily counters in **Overview**, **Storage** and **Cloud backup**. Today follows the recorder's calendar. Counters start when this version is installed and survive restarts. They count verified uploads, uploaded file bytes, confirmed cloud deletions and failed worker attempts. A single file may need multiple attempts. The queue includes delayed retries.
+
+**Clear queue** is available on the recorder with master password confirmation. It skips earlier recordings for all cameras using that provider, including older SD footage imported later. The cutoff uses the recording start time and survives a restart. A clip already being transferred may finish. Pending RAM clips are saved locally first. If that fails, check disk space and retry. Clearing leaves existing files in place and does not clear another provider's queue. Normal retention, disk pressure and automatic cloud cleanup still apply. Export important footage before it expires. Clearing cannot bypass a provider cooldown.
+
+**Automatic pacing.** TapoSync runs one automatic worker per provider. It allows at least one second between completed Drive operations and the next upload or deletion, and two seconds for MEGA. Rclone also has a transaction limit of 8 per second for Drive and 4 for MEGA, with a burst of one where supported. These are conservative app settings. Actual provider limits can differ, and a single clip can involve several requests. The worker alternates cleanup with uploads when there is room.
+
+**Rate limited** or **Transfer quota** means the affected worker pauses and retries automatically. It honors a retry delay when available, increases the pause on repeated limits and gradually speeds back up after success. The other provider runs independently. **Quota reached** indicates insufficient usable storage. Check the reserve, free space, protected clips and cleanup settings. A transfer limit alone never requests deletion.
 
 ## Security
+
+The top bar shows recorder date and time in 24-hour format, including when viewed from another time zone. Click the **TapoSync** logo above **Workspace** or the top **Lock** button to sign out of this dashboard. Recording and cloud workers continue.
 
 The dashboard, API, playback, downloads and thumbnails require a signed-in session. Setup is restricted to a launch from the recorder. Sign in and open **Security** to manage access.
 

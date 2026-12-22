@@ -161,6 +161,7 @@ def test_toggle_and_remote_browser_permissions(recorder, monkeypatch):
     assert remote.get("/api/recording-folders").status_code == 403
     for path in (
         SWITCH,
+        "/api/clear-queue/drive",
         "/api/save-recordings",
         "/api/security/password",
         "/api/settings",

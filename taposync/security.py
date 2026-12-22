@@ -344,7 +344,7 @@ class Access:
                     ):
                         return JSONResponse({"detail": "Request too large."}, 413)
                 if path.startswith(
-                    ("/api/cameras/", "/api/unlink/", "/api/pin/")
+                    ("/api/cameras/", "/api/unlink/", "/api/pin/", "/api/clear-queue/")
                 ) or path in (
                     "/api/link",
                     "/api/settings",

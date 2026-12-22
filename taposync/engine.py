@@ -267,7 +267,7 @@ class Engine:
         while not self.shutdown.is_set():
             wake.clear()
             try:
-                wait = cloud.tick()
+                wait = cloud.step()
                 if delay > 5:
                     self.s.log("recovery", f"{cloud.provider} cloud worker recovered.")
                 delay = 5

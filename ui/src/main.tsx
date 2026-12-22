@@ -857,7 +857,54 @@ function StorageBar({ cameras, provider, worker, used, limit }) {
     </>
   );
 }
-function Usage({ st, go }) {
+function CloudActivity({ worker, now }) {
+  const {
+    uploads = 0,
+    bytes: sent = 0,
+    deletions = 0,
+    failures = 0,
+  } = worker.today;
+  const seconds = Math.max(0, worker.retryAt - now);
+  return (
+    <div className="cloud-activity">
+      <div className="row">
+        <b>Today</b>
+        <span>{bytes(sent)} uploaded</span>
+      </div>
+      <div className="cloud-counts">
+        <span>
+          <b>{uploads}</b> uploads
+        </span>
+        <span>
+          <b>{deletions}</b> deletions
+        </span>
+        <span className={failures ? "amber" : ""}>
+          <b>{failures}</b> failures
+        </span>
+      </div>
+      <small>
+        {worker.reserve} GB reserved · {worker.interval}s minimum gap
+      </small>
+      {seconds > 0 && (
+        <small className="amber">
+          Automatic retry in {Math.floor(seconds / 60)}m {seconds % 60}s · Queue
+          retained
+        </small>
+      )}
+      {worker.status === "Quota reached" && (
+        <small className="amber">
+          Storage limit or reserve reached. Check free space, protected clips
+          and automatic cleanup.
+        </small>
+      )}
+      {worker.uploadFrom > 0 && (
+        <small>Uploading recordings from {when(worker.uploadFrom)}</small>
+      )}
+    </div>
+  );
+}
+
+function Usage({ st, go, save }) {
   const s = st.settings,
     active = Object.keys(st.clouds).filter(
       (p) =>
@@ -884,10 +931,13 @@ function Usage({ st, go }) {
           n = i ? (p === "none" ? "Cloud backup" : providers[p]) : "Local disk",
           worker = st.clouds[p] || {};
         const used = i ? worker.used || 0 : st.used,
-          limit = i ? worker.limit : s.local_gb;
+          limit =
+            i && linked
+              ? Number((worker.limit - worker.reserve).toPrecision(10))
+              : s.local_gb;
         return (
           <div key={n} className="usageblock">
-            <div className="inline">
+            <div className="inline usage-title">
               <span className={"sq " + (i ? "blue" : "")}>
                 {i ? <Cloud /> : <HardDrive />}
               </span>
@@ -902,6 +952,31 @@ function Usage({ st, go }) {
                       : s.reserve + " GB reserved"}
                 </small>
               </div>
+              {i > 0 && linked && st.local && (
+                <button
+                  className="clear-queue"
+                  type="button"
+                  disabled={!worker.queue}
+                  aria-label={"Clear " + n + " queue"}
+                  title={
+                    "Keep existing files and upload new footage only to " + n
+                  }
+                  onClick={() =>
+                    save(
+                      "clear-queue/" + p,
+                      {},
+                      undefined,
+                      "Clear the " +
+                        n +
+                        " upload queue for all assigned cameras? " +
+                        worker.queue +
+                        " queued at last refresh. This skips older recordings, including SD footage imported later. Only clips starting after confirmation will upload. Local files and existing cloud copies keep their normal retention. An active upload may finish.",
+                    )
+                  }
+                >
+                  Clear queue
+                </button>
+              )}
             </div>
             {i && !linked ? (
               <button className="outline" onClick={() => go(4)}>
@@ -917,6 +992,7 @@ function Usage({ st, go }) {
                 limit={limit}
               />
             )}
+            {i > 0 && linked && <CloudActivity worker={worker} now={st.now} />}
           </div>
         );
       })}
@@ -1937,7 +2013,7 @@ function Storage({ st, save, cloud, go, edit }) {
         </form>
       </section>
       <div className="stack">
-        <Usage st={st} go={go} />
+        <Usage st={st} go={go} save={save} />
         <section className="panel">
           <h2>Camera policies</h2>
           {cloud &&
@@ -2010,6 +2086,41 @@ function Host({ st }) {
     </div>
   );
 }
+function RecorderClock({ wall, offline }) {
+  // Advance the recorder's wall clock without converting it to the phone's zone.
+  const [reading, tick] = useState({ wall, seconds: 0 });
+  useEffect(() => {
+    if (offline) return;
+    const start = performance.now();
+    const timer = setInterval(
+      () =>
+        tick({ wall, seconds: Math.floor((performance.now() - start) / 1000) }),
+      1000,
+    );
+    return () => clearInterval(timer);
+  }, [wall, offline]);
+  const elapsed = reading.wall === wall ? reading.seconds : 0;
+  const date = new Date(Date.parse(wall + "Z") + elapsed * 1000);
+  return (
+    <span
+      className="date inline"
+      title={offline ? "Last recorder time" : "Recorder time"}
+    >
+      <CalendarDays />
+      <span>
+        {date.toLocaleDateString("en-GB", {
+          weekday: "short",
+          day: "numeric",
+          month: "short",
+          year: "numeric",
+          timeZone: "UTC",
+        })}
+      </span>
+      <time>{date.toISOString().slice(11, 19)}</time>
+    </span>
+  );
+}
+
 function App({ lock }) {
   const [st, set] = useState(null),
     [page, view] = useState(0),
@@ -2097,8 +2208,7 @@ function App({ lock }) {
     c =
       cs.find((c) => c.id === focus) ||
       cs.find((c) => c.source !== "live") ||
-      cs[0],
-    hour = new Date(st.now * 1000);
+      cs[0];
   const add = (
     <button
       className="primary"
@@ -2112,10 +2222,16 @@ function App({ lock }) {
   return (
     <>
       <aside className={menu ? "open" : ""}>
-        <div className="brand">
+        <button
+          className="brand brand-lock"
+          onClick={signOut}
+          title="Lock dashboard"
+          aria-label="TapoSync · Lock dashboard"
+        >
           <img src="/icon.svg" />
           TapoSync
-        </div>
+          <Lock />
+        </button>
         {[0, 1, 2, 9, 3, 4, 5, 6, 7, 8].map((i) => {
           const [label, Icon] = nav[i];
           return (
@@ -2168,15 +2284,7 @@ function App({ lock }) {
               <Lock />
               Lock
             </button>
-            <span className="date inline">
-              <CalendarDays />
-              {hour.toLocaleDateString("en-GB", {
-                weekday: "short",
-                day: "numeric",
-                month: "short",
-                year: "numeric",
-              })}
-            </span>
+            <RecorderClock wall={st.recorderTime} offline={down} />
             <button
               className="icon bell"
               title="Activity log"
@@ -2261,7 +2369,7 @@ function App({ lock }) {
                           : "Enable automatic downloads or an export folder first"}
                   </small>
                 </section>
-                <Usage st={st} go={go} />
+                <Usage st={st} go={go} save={save} />
               </div>
               <section className="panel">
                 <div className="row">

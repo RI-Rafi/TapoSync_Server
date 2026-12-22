@@ -377,8 +377,12 @@ def publish(
         ).fetchone():
             return
         p = store.settings.destination(cid)
-        eligible = p != "none" and cfg.needs_cloud(
-            {"start": start, "motion": motion or event}, time.time()
+        eligible = (
+            p != "none"
+            and start >= store.upload_from(p)
+            and cfg.needs_cloud(
+                {"start": start, "motion": motion or event}, time.time()
+            )
         )
         fallback = cfg.storage_mode == "cloud" and eligible
         buffered = False

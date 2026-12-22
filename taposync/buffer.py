@@ -116,8 +116,12 @@ class Pool:
             atomic_write(path, data)
             fallback = self.s.cameras()[cid].storage_mode == "cloud"
             self.s.run(
-                "UPDATE clips SET buffered=0,local=1,fallback=? WHERE path=?",
-                (int(fallback), rel),
+                "UPDATE clips SET buffered=0,local=1,fallback=(? AND start>=?) WHERE path=?",
+                (
+                    int(fallback),
+                    self.s.upload_from(self.s.settings.destination(cid)),
+                    rel,
+                ),
             )
             self.drop(rel)
 

@@ -159,6 +159,20 @@ aside {
 .brand img {
   width: 34px;
 }
+.brand-lock {
+  background: transparent;
+  border: 0;
+  justify-content: flex-start;
+  width: 100%;
+  gap: 8px;
+}
+.brand-lock svg {
+  width: 14px;
+  color: var(--dim);
+}
+.brand-lock:hover svg {
+  color: var(--green);
+}
 .group {
   padding: 25px 14px 12px;
   text-transform: uppercase;
@@ -284,6 +298,11 @@ main {
 }
 .date svg {
   width: 16px;
+}
+.date time {
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .bell {
   position: relative;
@@ -512,6 +531,37 @@ section {
 }
 .usageblock .inline {
   gap: 12px;
+}
+.usage-title {
+  flex-wrap: wrap;
+}
+.clear-queue {
+  font-size: 11px;
+  padding: 6px 9px;
+  margin-left: auto;
+}
+.cloud-activity {
+  background: #11161d;
+  padding: 10px 12px;
+  color: var(--dim);
+  border-radius: 9px;
+  font-size: 11px;
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+}
+.cloud-activity b {
+  color: var(--text);
+}
+.cloud-activity .row,
+.cloud-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  justify-content: space-between;
+}
+.cloud-activity small.amber {
+  color: #ffbf69;
 }
 .number {
   font-size: 12px;
@@ -1117,6 +1167,10 @@ button.delete-local:enabled:hover,
   :root {
     --side: 202px;
   }
+  .brand-lock {
+    font-size: 19px;
+    padding-inline: 6px;
+  }
   .content {
     padding: 24px;
   }
@@ -1162,11 +1216,24 @@ button.delete-local:enabled:hover,
   main {
     margin-left: 0;
   }
-  .date {
-    display: none;
-  }
 }
 @media (max-width: 735px) {
+  .top .date {
+    display: grid;
+    height: auto;
+    justify-items: end;
+    gap: 1px;
+    font-size: 10px;
+    margin-right: 0;
+    padding-right: 0;
+    border: 0;
+  }
+  .top .date time {
+    font-size: 12px;
+  }
+  .top .date svg {
+    display: none;
+  }
   .two,
   .split {
     grid-template-columns: minmax(0, 1fr);
@@ -1258,6 +1325,14 @@ button.delete-local:enabled:hover,
   }
 }
 @media (max-width: 475px) {
+  .top > span.inline {
+    font-size: 0;
+    gap: 0;
+  }
+  .top.row,
+  .top > div.inline {
+    gap: 5px;
+  }
   .penult {
     display: none;
   }

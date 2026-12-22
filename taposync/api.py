@@ -125,7 +125,12 @@ def build(engine: Engine, lan_host=""):
         now = int(time.time())
         cfg = s.settings
         clouds = {
-            p: {**worker.state, "byCamera": {}, "limit": cfg.account(p).cloud_gb}
+            p: {
+                **worker.snapshot(),
+                "byCamera": {},
+                "limit": cfg.account(p).cloud_gb,
+                "reserve": cfg.account(p).cloud_reserve,
+            }
             for p, worker in engine.clouds.items()
         }
         # Count verified copies even after local rotation or a route change.
@@ -364,6 +369,19 @@ def build(engine: Engine, lan_host=""):
         s.set("cloud:" + data.provider, protect(json.dumps(creds).encode()))
         s.log("settings", "Cloud account linked.")
         return {"ok": True}
+
+    @app.post("/api/clear-queue/{provider}")
+    def clear_queue(request: Request, provider: Literal["mega", "drive"]):
+        machine_only(request)
+        try:
+            skipped = engine.clouds[provider].clear_queue()
+        except OSError:
+            raise HTTPException(
+                409,
+                "Could not save pending RAM clips to disk. Check storage and retry.",
+            ) from None
+        security.audit(request, "Cleared upload queue", f"{provider} · {skipped} clips")
+        return {"ok": True, "skipped": skipped}
 
     @app.post("/api/unlink/{provider}")
     def unlink(request: Request, provider: Literal["mega", "drive"]):
