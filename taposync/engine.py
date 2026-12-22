@@ -3,6 +3,7 @@ import queue
 import threading
 import time
 
+from .adaptive import UploadBudget
 from .cloud import Cloud
 from .media import STAMP, finish, inbox, live
 from .store import DAY
@@ -18,7 +19,8 @@ def spawn(fun, *args):
 class Engine:
     def __init__(self, store):
         self.s = store
-        self.clouds = {p: Cloud(store, p) for p in ("drive", "mega")}
+        budget = UploadBudget()
+        self.clouds = {p: Cloud(store, p, budget) for p in ("drive", "mega")}
         self.transfer = threading.Lock()
         self.shutdown = threading.Event()
         self.workers = {}

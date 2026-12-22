@@ -429,6 +429,8 @@ def publish(
                 "UPDATE clips SET motion=2 WHERE cam=? AND start=?", (cid, start)
             )
     if eligible:
+        with store.pool.lock:
+            store.pool.arrivals[p] += 1
         store.pool.wake[p].set()
 
 

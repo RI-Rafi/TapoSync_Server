@@ -30,6 +30,7 @@ class Pool:
         self.unavailable = set()
         self.ready = queue.SimpleQueue()
         self.wake = {p: threading.Event() for p in ("drive", "mega")}
+        self.arrivals = dict.fromkeys(self.wake, 0)
         self.stopping = False
         self.resize()
 
@@ -56,11 +57,13 @@ class Pool:
         self.low = bounds["available"] < 512
         try:
             power = win32api.GetSystemPowerStatus()
+            self.on_battery = power["ACLineStatus"] == 0
             self.battery = power["ACLineStatus"] == 0 and (
                 power["BatteryLifePercent"] <= 10
                 or (power["BatteryFlag"] != 255 and bool(power["BatteryFlag"] & 4))
             )
         except win32api.error:
+            self.on_battery = False
             self.battery = False
 
     def snapshot(self):

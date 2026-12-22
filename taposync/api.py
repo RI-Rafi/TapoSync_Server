@@ -127,6 +127,7 @@ def build(engine: Engine, lan_host=""):
         clouds = {
             p: {
                 **worker.snapshot(),
+                "policy": cfg.account(p),
                 "byCamera": {},
                 "limit": cfg.account(p).cloud_gb,
                 "reserve": cfg.account(p).cloud_reserve,
@@ -337,6 +338,8 @@ def build(engine: Engine, lan_host=""):
                 )
         with s.cloud_guard:
             s.set("settings", data.model_dump_json())
+        for wake in s.pool.wake.values():
+            wake.set()
         s.log("settings", "Storage settings updated.")
         return {"ok": True}
 

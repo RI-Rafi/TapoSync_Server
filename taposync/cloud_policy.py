@@ -13,6 +13,7 @@ import httpx
 # A single mutation can cost several provider HTTP requests, including listing,
 # metadata checks, chunk uploads, and verification.
 TPS = {"drive": 8, "mega": 4}
+CEILING = {"drive": 20, "mega": 10}
 INTERVAL = {"drive": 1.0, "mega": 2.0}
 RATE = "Rate limited"
 TRANSFER = "Transfer quota"
@@ -123,6 +124,13 @@ class Pace:
         # Recordings can wake the idle worker, but cannot override the limit.
         return max(0, self.until - time.time(), self.next_slot - time.monotonic())
 
+    def target(self, seconds):
+        # Do not erase a provider-requested slowdown when the queue grows.
+        if self.interval <= self.base and not self.strikes:
+            self.interval = seconds
+        self.base = seconds
+        self.interval = max(seconds, self.interval)
+
     def success(self):
         if self.strikes:
             self.reason = ""
@@ -142,7 +150,7 @@ class Pace:
             return False
         self.strikes = min(8, self.strikes + 1)
         self.reason = reason
-        self.interval = min(12, self.interval * 2)
+        self.interval = max(self.base, min(12, self.interval * 2))
         initial = {RATE: 30, TRANSFER: 300, STORAGE: 60}[reason]
         delay = max(
             retry, min(3600, initial * 2 ** (self.strikes - 1))

@@ -563,6 +563,45 @@ section {
 .cloud-activity small.amber {
   color: #ffbf69;
 }
+.cloud-activity .controller-state b {
+  color: var(--green);
+  font-size: 12px;
+}
+.cloud-activity .controller-state b.amber {
+  color: #ffbf69;
+}
+.transfer-metrics {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 2px;
+}
+.transfer-metrics summary {
+  cursor: pointer;
+  color: #9fc7ff;
+  padding: 3px 0;
+}
+.transfer-metrics .row {
+  margin: 6px 0;
+}
+.upload-control {
+  padding: 14px;
+  border: 1px solid var(--line);
+  background: #11161d;
+  border-radius: 10px;
+  margin: 18px 0;
+}
+.upload-control .toggle:first-child {
+  margin-top: 0;
+}
+.upload-control small {
+  line-height: 1.5;
+}
+.upload-control .two {
+  align-items: end;
+}
+.upload-control .two label {
+  min-width: 0;
+}
 .number {
   font-size: 12px;
   color: var(--dim);

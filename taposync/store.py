@@ -68,6 +68,10 @@ class Camera(BaseModel):
 
 
 class AccountLimit(BaseModel):
+    profile: Literal["conservative", "balanced", "performance"] = "balanced"
+    adaptive: bool = True
+    learn: bool = True
+    manual_gap: float = Field(default=2, ge=0.5, le=60)
     cloud_gb: float = Field(ge=0.5, le=100000)
     cloud_reserve: float = Field(default=2, ge=0.1, le=1000)
     purge: bool = False
@@ -104,6 +108,9 @@ class Settings(BaseModel):
         )
 
     archive: str
+    upload_workers: int = Field(default=2, ge=1, le=2)
+    upload_mbps: int = Field(default=70, ge=1, le=1000)
+    reduce_on_battery: bool = True
     buffer_mb: int = Field(default=256, ge=32, le=4096)
     local_gb: float = Field(default=55, ge=1, le=100000)
     reserve: float = Field(default=3, ge=0.1, le=10000)

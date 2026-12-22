@@ -298,6 +298,183 @@ def test_large_file_does_not_block_other_uploads(system):
     assert w.snapshot()["queue"] == 1
 
 
+@pytest.mark.parametrize(("p", "cam"), [("drive", "camera-1"), ("mega", "camera-2")])
+def test_fresh_ssd_precedes_late_ram_import(system, p, cam):
+    s = system.s
+    w = system.clouds[p]
+    fresh = insert(s, 30, cam)
+    s.pool.spill(fresh["path"])
+    old = insert(s, 3600, cam)
+    assert old["buffered"]
+    w.step()
+    assert list(w.backend.objects) == [w.path(fresh)]
+    assert w.snapshot()["queue"] == 1
+    assert old["path"] in s.pool.held
+
+
+@pytest.mark.parametrize("p", ["drive", "mega"])
+def test_probes_back_off_and_learn(system, p):
+    s = system.s
+    w = system.clouds[p]
+    c = w.controller
+    assert s.settings.account(p).profile == "balanced"
+    c.tune(333)
+    base = c.tps
+    assert c.snapshot(333)["mode"] == "Recovery"
+    for uploads, queue in ((10, 325), (14, 313)):
+        s.pool.arrivals[p] += 2
+        c.uploads = uploads
+        c.sent = uploads * 8_000_000
+        c.latency = uploads * 1.5
+        c.begin -= 60
+        c.tune(queue)
+    stats = c.snapshot(313)
+    assert stats["uploads"] == 720 and stats["incoming"] == 120
+    assert stats["net"] == 600 and 1877 <= stats["eta"] <= 1880
+    assert stats["mbps"] == 12.8
+    assert c.tps > base and c.parallel == 2
+    assert Cloud(s, p).controller.level == 1
+    c.begin -= 60
+    c.uploads = 12
+    c.sent = 96_000_000
+    c.latency = 18
+    c.tune(301)
+    assert c.hold and c.parallel == 1 and c.level == 1
+    c.reset()
+    assert "eta" not in c.snapshot(300)
+    assert c.snapshot(0)["mode"] == "Idle"
+
+
+@pytest.mark.parametrize(
+    ("profile", "workers", "target"),
+    [("conservative", 1, 11), ("balanced", 2, 17), ("performance", 2, 20)],
+)
+def test_profile_safety_and_manual_override(system, profile, workers, target):
+    s = system.s
+    cfg = s.settings
+    policy = cfg.accounts["drive"] = cfg.account("drive")
+    policy.profile = profile
+    c = system.clouds["drive"].controller
+    c.level = 4
+    c.tune(600)
+    assert c.parallel == workers and c.tps == target
+    assert c.snapshot(600)["mode"] == "Emergency"
+    s.pool.on_battery = True
+    c.tune(600)
+    assert c.parallel == 1 and c.reason == "Battery power"
+    s.pool.on_battery = False
+    s.pool.low = True
+    c.tune(600)
+    assert c.parallel == 1 and c.reason == "Memory pressure"
+    s.pool.low = False
+    c.budget.busy = 3
+    c.tune(600)
+    assert c.parallel == 1 and c.reason == "High CPU"
+    c.budget.busy = 0
+    policy.adaptive = False
+    policy.manual_gap = 5
+    c.tune(600)
+    assert c.parallel == 1 and c.pace.interval == 5
+    policy.adaptive = True
+    c.tune(1)
+    assert c.parallel == 1 and c.snapshot(1)["mode"] == "Normal"
+
+
+def test_shared_limits(system, monkeypatch):
+    s = system.s
+    drive, mega = system.clouds["drive"], system.clouds["mega"]
+    budget = drive.budget
+    assert budget is mega.budget
+    rates = []
+    for worker in (drive, mega):
+        monkeypatch.setattr(worker.backend, "bandwidth", rates.append, raising=False)
+    with budget.reserve(s, "drive", drive.backend, 1) as a:
+        with budget.reserve(s, "mega", mega.backend, 2) as b:
+            assert a == b == 1
+            assert rates == [8750000, 4375000, 4375000]
+    with budget.reserve(s, "mega", mega.backend, 2) as b:
+        assert b == 2 and rates[-1] == 8750000
+        with budget.reserve(s, "drive", drive.backend, 1) as a:
+            assert not a
+    assert not budget.active and s.pool.wake["drive"].is_set()
+    s.settings.upload_workers = 1
+    with budget.reserve(s, "drive", drive.backend, 2) as a:
+        assert a == 1
+
+
+def test_pair_confirms_success_separately_from_throttled_clip(system, monkeypatch):
+    s = system.s
+    w = system.clouds["mega"]
+    for age in range(30, 400, 30):
+        insert(s, age, "camera-2")
+    w.controller.level = 2
+    barrier = threading.Barrier(2, timeout=5)
+    upload = w.backend.upload_buffer
+
+    def transfer(data, row, path):
+        barrier.wait()
+        if row["id"] == 2:
+            raise ValueError("Rate limit reached")
+        return upload(data, row, path)
+
+    monkeypatch.setattr(w.backend, "upload_buffer", transfer)
+    w.step()
+    stats = w.snapshot()
+    assert stats["controller"]["mode"] == "Cooldown" and stats["queue"] == 12
+    assert stats["today"]["failures"] == 1 and stats["today"]["uploads"] == 1
+    assert not s.uploading and not w.budget.active
+    assert s.rows("SELECT clip,state FROM copies ORDER BY clip") == [
+        {"clip": 1, "state": "ok"},
+        {"clip": 2, "state": "retry"},
+    ]
+    assert s.rows("SELECT local FROM clips WHERE id=2")[0]["local"]
+    assert w.step() > 0 and len(w.backend.objects) == 1
+
+
+def test_pair_prepares_only_one_extra_clip(system):
+    s = system.s
+    w = system.clouds["drive"]
+    for age in (1000, 900, 800):
+        insert(s, age)
+        w.tick()
+    s.settings.accounts["drive"] = s.settings.account("drive")
+    s.settings.accounts["drive"].purge = True
+    w.free = 2 * GB + 7
+    w.controller.parallel = 2
+    insert(s, 90)
+    insert(s, 60)
+    w.tick()
+    assert len(w.backend.removed) == 1
+    w.tick()
+    assert w.snapshot()["queue"] == 0
+    assert w.snapshot()["today"]["uploads"] == 5
+    assert len(w.backend.removed) == 1
+    assert not w.budget.active
+
+
+def test_profiles_persist_across_reload(system):
+    c = client(system)
+    state = c.get("/api/state").json()
+    payload = state["settings"]
+    assert payload["upload_workers"] == 2 and payload["upload_mbps"] == 70
+    payload["confirmPassword"] = "test only long passphrase"
+    for p, profile in (("drive", "performance"), ("mega", "conservative")):
+        account = state["clouds"][p]["policy"]
+        assert account["profile"] == "balanced"
+        payload["accounts"][p] = {**account, "profile": profile}
+    assert c.post("/api/settings", json=payload).is_success
+    again = Store(system.s.home)
+    try:
+        assert again.settings.account("drive").profile == "performance"
+        assert again.settings.account("mega").profile == "conservative"
+    finally:
+        again.db.close()
+    assert (
+        c.post("/api/settings", json={**payload, "upload_workers": 3}).status_code
+        == 422
+    )
+
+
 def delete_request(*clips):
     return {
         "confirmPassword": "test only long passphrase",
@@ -882,6 +1059,9 @@ def test_rclone_buffer_and_private_read(monkeypatch):
         assert "--drive-use-trash=false" in remote.process.args
         assert "--mega-hard-delete" in remote.process.args
         remote.call("list", fs=remote.fs, remote="")
+        remote.bandwidth(8750000)
+        rates = remote.client.post("core/bwlimit", json={}).json()
+        assert rates["bytesPerSecondTx"] == 8750000 and rates["bytesPerSecondRx"] == -1
         data = b"stream" * 900000
         remote.upload_buffer(data, {"size": len(data)}, "test/clip.mp4")
         assert remote.call("list", fs=":memory:taposync", remote="")["list"] == []

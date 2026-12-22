@@ -857,6 +857,20 @@ function StorageBar({ cameras, provider, worker, used, limit }) {
     </>
   );
 }
+const uploadProfiles = {
+  conservative: "Conservative",
+  balanced: "Balanced",
+  performance: "Performance",
+};
+const profileHelp = {
+  conservative:
+    "One upload at a time for this provider. Leaves more resources for other work.",
+  balanced:
+    "Starts with one upload. Tries a second during sustained backlogs when the recorder has capacity.",
+  performance:
+    "Shorter pauses and earlier parallel uploads. Uses more network and CPU capacity.",
+};
+
 function CloudActivity({ worker, now }) {
   const {
     uploads = 0,
@@ -865,8 +879,73 @@ function CloudActivity({ worker, now }) {
     failures = 0,
   } = worker.today;
   const seconds = Math.max(0, worker.retryAt - now);
+  const c = worker.controller;
+  const paused = worker.status !== "Connected";
   return (
     <div className="cloud-activity">
+      <div className="row controller-state">
+        <b className={paused ? "amber" : ""}>{c.mode}</b>
+        <span>{c.adaptive ? uploadProfiles[c.profile] : "Manual"}</span>
+      </div>
+      <div className="row">
+        <span>
+          {c.net == null
+            ? "Sampling…"
+            : c.net > 0
+              ? c.net + " fewer / h"
+              : c.net < 0
+                ? -c.net + " more / h"
+                : "Queue steady"}
+        </span>
+        <b>
+          {!worker.queue
+            ? "Queue empty"
+            : !paused && c.eta != null
+              ? "~" + age(Math.max(1, c.eta)) + " left"
+              : "ETA pending"}
+        </b>
+      </div>
+      <details className="transfer-metrics">
+        <summary>Transfer details</summary>
+        <div className="row">
+          <span>Provider</span>
+          <b>{paused ? worker.status : c.health}</b>
+        </div>
+        <div className="row">
+          <span>Active uploads</span>
+          <b>
+            {c.workers} / {c.slots}
+          </b>
+        </div>
+        <div className="row">
+          <span>Request target</span>
+          <b>{c.target} ops/s</b>
+        </div>
+        {c.net != null && (
+          <>
+            <div className="row">
+              <span>Upload speed</span>
+              <b>{c.mbps} Mbps</b>
+            </div>
+            <div className="row">
+              <span>Incoming clips</span>
+              <b>{c.incoming} / h</b>
+            </div>
+            <div className="row">
+              <span>Uploaded</span>
+              <b>{c.uploads} / h</b>
+            </div>
+            <div className="row">
+              <span>Deleted</span>
+              <b>{c.deletes} / h</b>
+            </div>
+          </>
+        )}
+        <small>
+          Rates use up to five recent minutes. Time remaining includes incoming
+          clips.
+        </small>
+      </details>
       <div className="row">
         <b>Today</b>
         <span>{bytes(sent)} uploaded</span>
@@ -970,7 +1049,7 @@ function Usage({ st, go, save }) {
                         n +
                         " upload queue for all assigned cameras? " +
                         worker.queue +
-                        " queued at last refresh. This skips older recordings, including SD footage imported later. Only clips starting after confirmation will upload. Local files and existing cloud copies keep their normal retention. An active upload may finish.",
+                        " queued at last refresh. This skips older recordings, including SD footage imported later. Only clips starting after confirmation will upload. Local files and existing cloud copies keep their normal retention. Active uploads may finish.",
                     )
                   }
                 >
@@ -1682,16 +1761,9 @@ function Storage({ st, save, cloud, go, edit }) {
   const [cfg, set] = useState(() => {
       const s = st.settings;
       const accounts = {
-        drive: { cloud_gb: 15, cloud_reserve: 2, purge: false },
-        mega: { cloud_gb: 20, cloud_reserve: 2, purge: false },
-        ...s.accounts,
+        drive: st.clouds.drive.policy,
+        mega: st.clouds.mega.policy,
       };
-      if (s.provider !== "none" && !s.accounts[s.provider])
-        accounts[s.provider] = {
-          cloud_gb: s.cloud_gb,
-          cloud_reserve: s.cloud_reserve,
-          purge: s.purge,
-        };
       return { ...s, accounts };
     }),
     [account, put] = useState({ user: "", password: "" });
@@ -1828,6 +1900,30 @@ function Storage({ st, save, cloud, go, edit }) {
                 Choose the same account for shared backups or separate accounts
                 for each camera. Local only mode overrides this assignment.
               </small>
+              <div className="upload-control">
+                <h3>Shared upload limits</h3>
+                <div className="two">
+                  {f.select("upload_workers", "Maximum uploads at once", {
+                    1: "1 upload",
+                    2: "2 uploads",
+                  })}
+                  <Field name="Combined upload limit (Mbps)">
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000}
+                      required
+                      value={cfg.upload_mbps}
+                      onChange={(e) => f.set("upload_mbps", +e.target.value)}
+                    />
+                  </Field>
+                </div>
+                {f.toggle(
+                  "reduce_on_battery",
+                  "Slow down on battery",
+                  "Use one upload and longer pauses while unplugged. CPU and memory protection always apply.",
+                )}
+              </div>
               <h3>Account settings</h3>
               <Field name="Manage account">
                 <select
@@ -1944,6 +2040,45 @@ function Storage({ st, save, cloud, go, edit }) {
                       </button>
                     </div>
                   )}
+                  <div className="upload-control">
+                    {limit.toggle(
+                      "adaptive",
+                      "Adaptive uploads",
+                      "Adjust the pace every minute. Newest footage goes first, whether on disk or in RAM.",
+                    )}
+                    {cfg.accounts[p].adaptive ? (
+                      <>
+                        {limit.select(
+                          "profile",
+                          "Upload profile",
+                          uploadProfiles,
+                        )}
+                        <small>{profileHelp[cfg.accounts[p].profile]}</small>
+                        {limit.toggle(
+                          "learn",
+                          "Remember learned speed",
+                          "Reuse this provider’s successful pace after a restart.",
+                        )}
+                      </>
+                    ) : (
+                      <Field
+                        name="Pause between operations (seconds)"
+                        des="One upload at a time. Cooldowns and recorder protections still apply."
+                      >
+                        <input
+                          min={0.5}
+                          max={60}
+                          step={0.5}
+                          required
+                          type="number"
+                          value={cfg.accounts[p].manual_gap}
+                          onChange={(e) =>
+                            limit.set("manual_gap", +e.target.value)
+                          }
+                        />
+                      </Field>
+                    )}
+                  </div>
                   <div className="two">
                     {limit.text("cloud_gb", "Cloud limit (GB)", "", "number")}
                     {limit.text("cloud_reserve", "Reserve (GB)", "", "number")}

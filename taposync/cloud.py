@@ -8,13 +8,15 @@ import socket
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
 import httpx
 
-from .cloud_policy import TPS, Pace, record
+from .adaptive import Controller, UploadBudget
+from .cloud_policy import CEILING, TPS, Pace, classify, record
 from .media import BASE
 from .store import GB, reveal
 
@@ -22,6 +24,10 @@ from .store import GB, reveal
 class Remote:
     def __init__(self, provider, credentials=None):
         self.provider = provider
+        self.target = TPS.get(provider, 0)
+        self.rate_lock = threading.Lock()
+        self.next_call = 0
+        self.bandwidth_limit = None
         self.fs = "bucket:"
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -50,7 +56,7 @@ class Remote:
                 "--mega-hard-delete",
                 "--immutable",
                 "--tpslimit",
-                str(TPS.get(provider, 0)),
+                str(CEILING.get(provider, 0)),
                 "--tpslimit-burst",
                 "1",
                 "--timeout",
@@ -81,7 +87,25 @@ class Remote:
             self.process.terminate()
         self.process.wait(timeout=5)
 
+    def bandwidth(self, limit):
+        if limit != self.bandwidth_limit:
+            response = self.client.post(
+                "core/bwlimit", json={"rate": f"{limit}B:off"}, timeout=3
+            )
+            response.raise_for_status()
+            if response.json().get("bytesPerSecondTx") != limit:
+                raise ValueError("Upload limit not applied")
+            self.bandwidth_limit = limit
+
     def call(self, op, **data):
+        # Throttle dispatch separately from Rclone's hard HTTP ceiling. One
+        # operation may fan out into multiple backend HTTP requests.
+        if self.target and (data.get("fs") == self.fs or data.get("dstFs") == self.fs):
+            with self.rate_lock:
+                pause = self.next_call - time.monotonic()
+                if pause > 0:
+                    time.sleep(pause)
+                self.next_call = time.monotonic() + 1 / self.target
         for i in range(40):
             try:
                 response = self.client.post("operations/" + op, json=data)
@@ -174,7 +198,7 @@ class Remote:
 
 
 class Cloud:
-    def __init__(self, store, provider=None):
+    def __init__(self, store, provider=None, budget=None):
         self.provider = provider
         self.s = store
         self.backend = None
@@ -183,8 +207,13 @@ class Cloud:
         self.free = None
         self.next_scan = 0
         self.prefer_upload = False
+        self.prepared = False
         self.queue_lock = threading.Lock()
         self.pace = Pace(store, provider) if provider else None
+        self.budget = budget or UploadBudget()
+        self.controller = (
+            Controller(store, provider, self.pace, self.budget) if provider else None
+        )
 
     def pending(self, p, cfg, cams, now, *, count=False, before=None):
         """Use the same eligibility predicate for scheduling and dashboard counts."""
@@ -215,7 +244,7 @@ class Cloud:
         return self.s.rows(
             "SELECT c.*,p.attempt"
             + query
-            + " AND (p.retry IS NULL OR p.retry<=?) ORDER BY c.size>?,c.buffered DESC,c.start DESC LIMIT 1",
+            + " AND (p.retry IS NULL OR p.retry<=?) ORDER BY c.size>?,c.start DESC,c.buffered DESC,c.id DESC LIMIT 2",
             (*params, now, capacity),
         )
 
@@ -252,6 +281,7 @@ class Cloud:
         }
         if snapshot["retryAt"]:
             snapshot["status"] = self.pace.reason
+        snapshot["controller"] = self.controller.snapshot(snapshot["queue"])
         return snapshot
 
     def clear_queue(self):
@@ -277,6 +307,7 @@ class Cloud:
                     if pending[0] not in s.pool.held:
                         raise OSError("Buffer unavailable")
                     s.pool.spill(pending[0])
+            self.controller.reset()
         s.pool.wake[p].set()
         s.log(
             "settings",
@@ -312,11 +343,23 @@ class Cloud:
     def step(self):
         """The worker loop may wake early for new clips or a queue reset."""
         delay = self.pace.delay()
-        if delay > 0 and self.s.settings.active(self.provider, self.s.cameras()):
+        cfg, cams = self.s.settings, self.s.cameras()
+        active = cfg.active(self.provider, cams)
+        if delay > 0 and active and time.monotonic() - self.controller.begin < 60:
             return min(delay, 5)
         try:
+            count = (
+                self.pending(self.provider, cfg, cams, int(time.time()), count=True)
+                if active
+                else 0
+            )
+            with self.queue_lock:
+                self.controller.tune(count)
+            if delay > 0 and active:
+                return min(delay, 5)
             return self.tick()
         except Exception as exc:
+            self.controller.failure()
             if not self.pace.failed(exc):
                 raise
             self.refresh = 0
@@ -372,6 +415,8 @@ class Cloud:
                 return 10
             self.backend = Remote(p, json.loads(reveal(token)))
             self.refresh = 0
+        if self.controller and isinstance(self.backend, Remote):
+            self.backend.target = self.controller.tps
         if self.refresh <= now:
             about = self.backend.call("about", fs=self.backend.fs)
             self.free = about.get("free")
@@ -390,17 +435,31 @@ class Cloud:
             "free": self.free,
             "last": s.get("uploaded:" + p, 0),
         }
-        # Keep only one candidate in Python even after a long outage.
+        # The two newest eligible clips bound the batch, even after a long outage.
         cutoff = s.upload_from(p)
         queue = self.pending(p, cfg, cams, now)
         needed = queue[0]["size"] if queue else 0
+        workers = self.controller.parallel if self.controller else 1
+        prepare = 0
+        if workers == 2 and len(queue) > 1:
+            pair = needed + queue[1]["size"]
+            if pair > headroom:
+                workers = 1
+                # At most one small, older clip for a second slot. Never
+                # rotate ahead if another provider needs that slot.
+                if (
+                    not self.prepared
+                    and needed <= headroom
+                    and pair <= (limit.cloud_gb - limit.cloud_reserve) * GB
+                    and pair - headroom <= 32 * 1024**2
+                    and self.budget.pair_available(s)
+                ):
+                    prepare = pair - headroom
         can_fit = needed <= (limit.cloud_gb - limit.cloud_reserve) * GB
         # Alternate catch-up uploads with expiration cleanup when space allows.
         prioritize = self.prefer_upload and queue and headroom >= needed
-        if (
-            limit.purge
-            and not prioritize
-            and (headroom < needed or now >= self.next_scan)
+        if limit.purge and (
+            prepare or (not prioritize and (headroom < needed or now >= self.next_scan))
         ):
             # Oldest day first, then oldest clip. Stop as soon as there is
             # enough room so a nearly full account never loses an entire day.
@@ -409,7 +468,14 @@ class Cloud:
                 if cfg.destination(r["cam"]) != p or cam.mode == "off":
                     continue
                 expired = not cam.needs_cloud(r, now)
-                if not expired and (
+                if prepare:
+                    # Don't skip to a larger (or newer) clip for speculative space.
+                    if (
+                        r["start"] >= queue[1]["start"]
+                        or not prepare <= r["size"] <= 32 * 1024**2
+                    ):
+                        break
+                elif not expired and (
                     not can_fit
                     or headroom >= needed
                     or not queue
@@ -445,18 +511,22 @@ class Cloud:
                         )
                         if removed is not False:
                             record(db, p, deletions=1)
+                            if self.controller:
+                                self.controller.deletes += 1
                 if self.pace:
                     self.pace.success()
                 if removed is not False:
                     self.free += r["size"]
                 else:
                     self.refresh = 0
+                self.prepared = self.prepared or bool(prepare)
                 self.prefer_upload = True
                 self.refresh = min(self.refresh, now + 5)
                 self.next_scan = 0
                 return 0.2
             self.next_scan = now + 60
         if not queue:
+            self.prepared = False
             s.pool.unavailable.discard(p)
             with s.guard:
                 for row in s.rows(
@@ -474,12 +544,48 @@ class Cloud:
         self.prefer_upload = False
         if s.settings != cfg or s.cameras()[r["cam"]] != cams[r["cam"]]:
             return 1
+        with self.budget.reserve(s, p, self.backend, min(workers, len(queue))) as slots:
+            if not slots:
+                return 0.5
+            self.prepared = False
+            if slots == 1:
+                self.upload_one(queue[0], p, cfg, cams, now)
+            else:
+                # One bounded pair at a time. Re-select by capture timestamp
+                # before every batch. Neither task can outlive this worker.
+                with ThreadPoolExecutor(
+                    max_workers=2, thread_name_prefix="backup"
+                ) as executor:
+                    jobs = [
+                        executor.submit(self.upload_one, row, p, cfg, cams, now)
+                        for row in queue[:slots]
+                    ]
+                failures = [job.exception() for job in jobs if job.exception()]
+                if failures:
+                    for _ in failures[1:]:
+                        with s.mutex, s.db as db:
+                            record(db, p, failures=1)
+                    raise max(
+                        failures,
+                        key=lambda exc: (
+                            bool(classify(p, exc)[0]),
+                            classify(p, exc)[1],
+                        ),
+                    )
+        return 0.2
+
+    def upload_one(self, r, p, cfg, cams, now):
+        s = self.s
+        started = time.monotonic()
         remote = self.path(r)
         # A local copy can be removed after the queue query. Reserve only the
         # chosen clip, without holding the archive lock over a network call.
         with self.queue_lock, s.guard:
             if (
-                r["start"] < s.upload_from(p)
+                s.pool.stopping
+                or s.settings != cfg
+                or s.cameras()[r["cam"]] != cams[r["cam"]]
+                or r["start"] < s.upload_from(p)
                 or r["id"] in s.uploading
                 or not s.rows(
                     "SELECT 1 FROM clips WHERE id=? AND path=? AND (local=1 OR buffered=1)",
@@ -513,17 +619,21 @@ class Cloud:
                 s.pool.drop(r["path"])
                 if r["fallback"]:
                     self.release_fallback(r, p)
-            self.free -= r["size"]
-            if self.pace:
-                self.pace.success()
-            s.set("uploaded:" + p, now)
-            s.pool.unavailable.discard(p)
-            self.state.update(
-                status="Connected",
-                last=now,
-                used=used + r["size"],
-                free=self.free,
-            )
+            with self.queue_lock:
+                self.free -= r["size"]
+                if self.pace:
+                    self.pace.success()
+                    self.controller.uploads += 1
+                    self.controller.sent += r["size"]
+                    self.controller.latency += time.monotonic() - started
+                s.set("uploaded:" + p, now)
+                s.pool.unavailable.discard(p)
+                self.state.update(
+                    status="Connected",
+                    last=now,
+                    used=self.state["used"] + r["size"],
+                    free=self.free,
+                )
         except Exception:
             self.refresh = 0
             s.pool.spill(r["path"])
@@ -551,7 +661,6 @@ class Cloud:
         finally:
             with s.guard:
                 s.uploading.discard(r["id"])
-        return 0.2
 
     def release_fallback(self, row, p):
         s = self.s
