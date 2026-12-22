@@ -13,6 +13,7 @@ from .remote import check_target
 from .store import DAY, MediaBusy, key_for, reveal
 from .topo_client import TapoCloud, validate_region
 from .vault import thumbnail
+from .weekly import remember_sd, sd_clip
 
 
 class Paused(Exception):
@@ -143,6 +144,13 @@ class Sync:
             first = local_day
         history = now >= self.next_history
         found = {}
+        slots = self.s.weekly.slots(self.cid)
+        prefixes = {
+            r["start"]: r["end"]
+            for r in self.s.rows(
+                "SELECT start,end FROM sd_prefix WHERE cam=?", (self.cid,)
+            )
+        }
         seen = {
             r["start"]
             for r in self.s.rows(
@@ -160,11 +168,11 @@ class Sync:
                     now - self.cfg.days * DAY <= c.start
                     and (not first or c.local.strftime("%Y%m%d") >= first)
                     and c.end <= now - 15
-                    and c.start not in seen
                     and 0 < c.seconds <= MAX_SECONDS
-                    and self.cooldown.get(c.start, 0) <= now
                 ):
-                    found[c.start] = c
+                    part = sd_clip(slots, c, seen, prefixes)
+                    if part and self.cooldown.get(part.start, 0) <= now:
+                        found[part.start] = part
         if history:
             self.next_history = now + 900
         self.cooldown = {k: v for k, v in self.cooldown.items() if v > now}
@@ -232,9 +240,7 @@ class Sync:
                 )
                 finish(self.s, self.cid, result["path"], clip.start, latest, event=True)
                 self.s.run("DELETE FROM config WHERE k=?", ("sdwriting:" + self.cid,))
-                self.s.run(
-                    "INSERT OR IGNORE INTO sd_saved VALUES(?,?)", (self.cid, clip.start)
-                )
+                remember_sd(self.s, self.cid, clip)
                 self.last = int(time.time())
                 self.s.set("sdlast:" + self.cid, self.last)
                 if cfg.audio and not result["ok"]:
@@ -248,6 +254,10 @@ class Sync:
     def cycle(self):
         self.speed = 0
         self.check()
+        if "1" not in self.s.weekly.slots(self.cid):
+            self.queue = 0
+            self.status("Paused by schedule")
+            return
         self.s.root()
         self.status("Checking SD card")
         t = self.restore()

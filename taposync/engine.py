@@ -103,11 +103,17 @@ class Engine:
             return
         while not self.shutdown.is_set() and not stop.is_set():
             try:
+                if cfg.source == "live" and not self.s.weekly.live(cid, time.time()):
+                    offline, delay = None, 2
+                    report("Paused by schedule", speed=0, retry=0)
+                    stop.wait(1)
+                    continue
                 self.s.root()
                 if cfg.source == "live":
                     self.state[cid]["connection"] = time.monotonic_ns()
+                    report("Connecting", retry=0)
                     live(self.s, cid, cfg, stop, report, self.previews)
-                    if not stop.is_set():
+                    if not stop.is_set() and self.s.weekly.live(cid, time.time()):
                         raise OSError("Source closed")
                 elif cfg.source == "folder":
                     inbox(self.s, cid, cfg, stop, report)

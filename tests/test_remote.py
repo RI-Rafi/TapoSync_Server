@@ -118,6 +118,25 @@ def test_session_isolation(dashboard):
     assert post("download", **info).status_code == 409
 
 
+def test_manual_download_respects_excluded_times(dashboard):
+    s, c, login, post, info = dashboard
+    assert c.post(
+        "/api/schedules",
+        json={
+            "action": "apply",
+            "camera": "camera-2",
+            "source": "direct",
+            "slots": "0" * 336,
+            "enabled": True,
+            "version": 0,
+            "confirmPassword": login["password"],
+        },
+    ).is_success
+    response = post("download", **info)
+    assert response.status_code == 400 and "schedule" in response.text
+    assert not s.rows("SELECT * FROM clips")
+
+
 def test_interruption(dashboard, monkeypatch):
     s, c, login, post, info = dashboard
 

@@ -173,6 +173,11 @@ class Store:
               deletions INTEGER,failures INTEGER);
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,ts INTEGER,cam TEXT,kind TEXT,msg TEXT);
             CREATE TABLE IF NOT EXISTS sd_saved(cam TEXT,start INTEGER,PRIMARY KEY(cam,start));
+            CREATE TABLE IF NOT EXISTS sd_prefix(cam TEXT,start INTEGER,end INTEGER,PRIMARY KEY(cam,start));
+            CREATE TRIGGER IF NOT EXISTS forget_prefix AFTER DELETE ON sd_saved
+              BEGIN DELETE FROM sd_prefix WHERE cam=old.cam AND start=old.start; END;
+            CREATE TABLE IF NOT EXISTS week_history(
+              cam TEXT,since INTEGER,slots TEXT,PRIMARY KEY(cam,since));
             CREATE TABLE IF NOT EXISTS sd_gaps(
               cam TEXT,start INTEGER,end INTEGER,retry INTEGER DEFAULT 0,
               PRIMARY KEY(cam,start),CHECK(end>start));
@@ -198,8 +203,10 @@ class Store:
         self.installation = self.get("installation")
         self.settings = Settings.model_validate_json(self.get("settings"))
         from .buffer import Pool
+        from .weekly import Schedules
 
         self.pool = Pool(self)
+        self.weekly = Schedules(self)
 
     @contextmanager
     def sd_stream(self, device):

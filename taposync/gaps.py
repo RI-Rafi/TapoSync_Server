@@ -13,6 +13,7 @@ from .media import finish
 from .relay import MAX_SECONDS, Clip, Notice
 from .store import DAY, MediaBusy, key_for
 from .topo_client import TapoCloud
+from .weekly import recovery_windows
 
 
 def subtract(db, cid, start, end):
@@ -29,8 +30,11 @@ def subtract(db, cid, start, end):
 
 
 def enqueue(db, cid, start, end):
-    if end <= start:
-        return
+    for a, b in recovery_windows(db, cid, start, end):
+        enqueue_window(db, cid, a, b)
+
+
+def enqueue_window(db, cid, start, end):
     # Combine overlapping work, including volatile copies lost in a server restart.
     for r in db.execute(
         "SELECT * FROM sd_gaps WHERE cam=? AND start<=? AND end>=?", (cid, end, start)

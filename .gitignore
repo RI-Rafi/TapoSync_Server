@@ -14,6 +14,10 @@
 !/run.py
 !/taposync/__init__.py
 !/taposync/api.py
+!/taposync/weekly.py
+!/tests/test_weekly.py
+!/ui/src/Weekly.tsx
+!/ui/src/weekly.css
 !/taposync/recordings.py
 !/taposync/exports.py
 !/tests/test_exports.py

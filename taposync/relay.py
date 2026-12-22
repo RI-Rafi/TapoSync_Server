@@ -52,6 +52,7 @@ class Clip:
     start: int
     end: int
     local: datetime
+    prefix: bool = False
 
     @property
     def seconds(self):

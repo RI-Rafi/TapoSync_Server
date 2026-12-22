@@ -512,7 +512,9 @@ class CaptureClock:
         return True
 
 
-def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None):
+def segment(
+    store, cid, cfg, media, stop, report, clock=time.time, preview=None, wall=time.time
+):
     video = media.streams.video[0]
     tracks = [video] + (list(media.streams.audio[:1]) if cfg.audio else [])
     output = None
@@ -544,7 +546,9 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None)
 
     try:
         for p in media.demux(*tracks):
-            if stop.is_set():
+            # Stop before the first out-of-window packet, even mid-segment.
+            # The finally block seals the allowed prefix and releases the stream.
+            if stop.is_set() or not store.weekly.live(cid, wall()):
                 break
             now_mono = time.monotonic()
             if p.stream not in tracks or not clocks[p.stream.index].apply(p, now_mono):
@@ -585,6 +589,8 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None)
                 )
                 if abs(start - now) > 4:
                     start = now
+                if not store.weekly.live(cid, start):
+                    start = now
                 current = store.file(key_for(cid, start) + ".nut")
                 while (
                     current.exists()
@@ -596,6 +602,8 @@ def segment(store, cid, cfg, media, stop, report, clock=time.time, preview=None)
                 ):
                     start += 1
                     current = store.file(key_for(cid, start) + ".nut")
+                if not store.weekly.live(cid, start):
+                    break
                 current.parent.mkdir(exist_ok=True, parents=True)
                 if cfg.storage_mode != "local":
                     scratch = Scratch(store.pool, current)

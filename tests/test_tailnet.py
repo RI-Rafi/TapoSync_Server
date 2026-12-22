@@ -159,6 +159,18 @@ def test_toggle_and_remote_browser_permissions(recorder, monkeypatch):
     assert remote.get(CERT).status_code == 403
     assert remote.get("/api/remote").status_code == 403
     assert remote.get("/api/recording-folders").status_code == 403
+    schedule = {
+        "action": "apply",
+        "camera": "camera-1",
+        "source": "live",
+        "slots": "0" * 336,
+        "enabled": True,
+        "version": 0,
+    }
+    assert remote.get("/api/schedules").is_success
+    assert remote.post("/api/schedules", json=schedule).status_code == 401
+    assert remote.post("/api/schedules", json={**schedule, **CONFIRM}).is_success
+    assert owner.get("/api/schedules").json()["rules"]["camera-1"]["slots"] == "0" * 336
     for path in (
         SWITCH,
         "/api/clear-queue/drive",
@@ -175,6 +187,9 @@ def test_toggle_and_remote_browser_permissions(recorder, monkeypatch):
     assert wrong.get("/api/state").status_code == 401
     assert owner.post(SWITCH, json={**CONFIRM, "enabled": False}).is_success
     assert not network.current and site.server.should_exit
+    assert (
+        remote.post("/api/schedules", json={**schedule, **CONFIRM}).status_code == 403
+    )
     assert remote.get("/api/state").status_code == 403
     assert owner.get("/api/state").is_success
     assert not build(Engine(s)).state.security.tailnet.enabled

@@ -292,6 +292,7 @@ export function useAutoLock(api, minutes, lock) {
 }
 
 const actions = {
+  schedules: "Save schedule",
   password: "Change master password",
   approve: "Approve browser",
   revoke: "Revoke browser",
@@ -320,6 +321,9 @@ export function Confirm({ request, close, api, tell, lock }) {
       ? request.url.split("/")[1]
       : request.url.split("/")[0];
   const changing = action === "password";
+  const deletingProfile =
+    action === "schedules" && request.data.action === "delete";
+  const label = deletingProfile ? "Delete profile" : actions[action];
   async function submit(e) {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.target));
@@ -388,7 +392,7 @@ export function Confirm({ request, close, api, tell, lock }) {
     <div className="mask confirm">
       <section className="dialog" role="dialog" aria-modal="true">
         <div className="row">
-          <h2>{actions[action]}</h2>
+          <h2>{label}</h2>
           <button
             className="icon"
             aria-label="Cancel"
@@ -421,11 +425,15 @@ export function Confirm({ request, close, api, tell, lock }) {
             </div>
           )}
           <button
-            className={action === "delete-local" ? "delete-local" : "primary"}
+            className={
+              action === "delete-local" || deletingProfile
+                ? "delete-local"
+                : "primary"
+            }
             disabled={busy}
           >
             <ShieldCheck />
-            {busy ? "Checking…" : actions[action]}
+            {busy ? "Checking…" : label}
           </button>
         </form>
       </section>

@@ -14,6 +14,7 @@ from .media import finish
 from .relay import MAX_BYTES, MAX_SECONDS, Notice, Trial, explain
 from .security import machine_only
 from .store import DAY, GB, MediaBusy, key_for, protect, reveal
+from .weekly import remember_sd, sd_clip, windows
 
 
 class Connection:
@@ -58,6 +59,10 @@ def check_target(store, cid, clip, model, automatic=False):
         )
     if clip.end > now or not 1 <= clip.seconds <= MAX_SECONDS:
         raise Notice("Choose a completed recording up to five minutes long.")
+    if list(
+        windows(store.weekly.slots(cid), clip.start, clip.end, clip.local.tzinfo)
+    ) != [(clip.start, clip.end)]:
+        raise Notice("Outside the camera’s download schedule.")
     if store.rows(
         "SELECT id FROM clips WHERE cam=? AND start=?", (cid, clip.start)
     ) or any(
@@ -342,7 +347,33 @@ def install_remote(app, security, store, transfer, engine):
                         "The list changed. Refresh the date and select the recording again."
                     )
                 cid = string("destination")
-                clip = t.clips[index]
+                original = t.clips[index]
+                if (
+                    not 0 < original.seconds <= MAX_SECONDS
+                    or original.end > time.time()
+                ):
+                    raise Notice(
+                        "Choose a completed recording up to five minutes long."
+                    )
+                seen = {
+                    r["start"]
+                    for r in store.rows(
+                        "SELECT start FROM clips WHERE cam=? AND start>=? AND start<?",
+                        (cid, original.start, original.end),
+                    )
+                }
+                prefixes = {
+                    r["start"]: r["end"]
+                    for r in store.rows(
+                        "SELECT start,end FROM sd_prefix WHERE cam=? AND start=?",
+                        (cid, original.start),
+                    )
+                }
+                clip = sd_clip(store.weekly.slots(cid), original, seen, prefixes)
+                if not clip:
+                    raise Notice(
+                        "Already saved or outside the camera’s download schedule."
+                    )
                 if not transfer.acquire(blocking=False):
                     raise Notice("Another clip is being imported.")
                 try:
@@ -359,7 +390,11 @@ def install_remote(app, security, store, transfer, engine):
                         t.audio = cfg.audio
                         try:
                             with store.sd_stream(t.selected["deviceId"]):
-                                result = t.download(index, progress)
+                                t.clips[index] = clip
+                                try:
+                                    result = t.download(index, progress)
+                                finally:
+                                    t.clips[index] = original
                         except MediaBusy:
                             raise Notice(
                                 "Camera busy. Close Live view or wait for the current transfer."
@@ -377,10 +412,7 @@ def install_remote(app, security, store, transfer, engine):
                             )
                         active()
                         finish(store, cid, result["path"], clip.start, cfg, event=True)
-                        store.run(
-                            "INSERT OR IGNORE INTO sd_saved VALUES(?,?)",
-                            (cid, clip.start),
-                        )
+                        remember_sd(store, cid, clip)
                     row = store.rows(
                         "SELECT id FROM clips WHERE cam=? AND start=?",
                         (cid, clip.start),

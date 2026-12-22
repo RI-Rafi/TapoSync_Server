@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import recordings, vault
+from . import recordings, vault, weekly
 from .buffer import Scratch
 from .engine import Engine
 from .media import BASE, FFMPEG, finish
@@ -119,6 +119,7 @@ def build(engine: Engine, lan_host=""):
     security.install(app)
     app.state.security = security
     recordings.install(app, engine, security)
+    weekly.install(app, engine, security)
 
     @app.get("/api/state")
     def state(request: Request):

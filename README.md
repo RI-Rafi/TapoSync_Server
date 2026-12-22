@@ -34,6 +34,19 @@ A restart signs out all browsers. If **Create your login** reappears, stop befor
 
 Source control contains no runtime profile. Set up the server separately and reconnect the cameras and cloud provider there. Back up the data folder privately with TapoSync stopped. Store the recovery kit separately. Avoid running two recorders against the same cameras during migration.
 
+## Recording Schedule
+
+Scheduling starts **off** for each camera. Until you enable it, an enabled RTSP camera records around the clock and Remote Tapo can import all eligible footage. Schedules do not enable a camera, pair an SD card or change the recording settings inside the Tapo app.
+
+1. Open **Workspace → Recording Schedule**, choose a camera and switch on **Enable scheduling**. Export folders keep their existing bandwidth controls.
+2. Choose a saved profile or edit the weekly grid. Blue allows capture or download. Black excludes it. Each tile is 30 minutes, from Sunday through Saturday. Tap once to switch a tile or drag across tiles to apply the first tile’s new state. On touchscreens, swipe the time labels to scroll. With a keyboard, use the arrow keys and Space.
+3. To reuse the grid, choose **New profile**, name it and adjust the tiles. Use **Save profile** to save the template and the selected camera’s settings together. Use **Save schedule** for a camera-only change. Confirm with the master password on every device, including an approved Tailscale or LAN browser. Unsaved edits have no effect. If someone else has made changes, reload before editing again.
+4. To apply a profile to another camera, choose that camera and profile, enable scheduling and save. Changes apply to that camera only. Deleting a profile requires confirmation and leaves existing camera schedules in place as custom grids. **Record 24x7** is permanent. Select it and save to allow every slot, or turn scheduling off and save to keep your grid for later.
+
+**Live Recording Schedule** uses the recorder’s local clock. At a black tile, TapoSync closes the allowed portion of the current segment and releases the RTSP connection. Local Live view shares that connection and pauses too. Capture resumes at the next available keyframe in an allowed slot. A scheduled break creates no footage, upload work or SD recovery request. Recovery remembers intentional breaks across restarts and schedule changes. Earlier clips and pending backups keep their usual rules.
+
+**Download Schedule** uses the original time on the remote camera. Both manual and automatic Remote Tapo imports request only the selected portions of completed SD clips. For example, if downloads are enabled from 08:00 and a clip spans 07:59:45–08:00:15, only the final 15 seconds are requested. Actual seek precision depends on camera firmware. The separate **Bandwidth** page controls when automatic transfers run and how fast they run, using recorder time. Expanding a schedule can make older footage eligible within the selected date range and retention. Remote Live view is independent.
+
 ## Remote Tapo · experimental
 
 1. Use the dashboard on the recorder laptop. In **Cameras**, **Camera 2** defaults to the **Remote Tapo** source and C210 model. Check that model, audio, retention and cloud settings match your intended destination. To use another model, add a Remote Tapo camera profile for it. Keep existing live sources unchanged.
@@ -241,7 +254,7 @@ Tailscale access and LAN access are independent and both are off by default. Use
 1. On the recorder open **Security → Network exposure → Tailscale access**. Confirm with the master password. TapoSync saves this preference in the local profile. It can be switched off the same way without restarting the recorder.
 2. Wait for **Listening** and copy the HTTPS link to the other device. It uses only the recorder's verified Tailscale IPv4 address and TCP port 8443. If Tailscale is disconnected at boot, TapoSync waits and retries automatically. A changed IP produces a new URL and certificate.
 3. Expand **Verify HTTPS certificate** on the recorder. The certificate is self-signed. Before entering credentials, compare the certificate's SHA-256 fingerprint with the value on the recorder. If needed transfer the downloaded public certificate to your device over a trusted channel. Never share the private key or bypass a mismatched fingerprint.
-4. Sign in on the other device. Match its request code and Tailscale IP under **Security → Authorized browsers** on the recorder, approve it and sign in again. Remote access uses the existing browser approval and idle lock. Tailscale browsers cannot manage the recorder, delete local clips or become the password laptop.
+4. Sign in on the other device. Match its request code and Tailscale IP under **Security → Authorized browsers** on the recorder, approve it and sign in again. Remote access uses the existing browser approval and idle lock. Approved browsers can edit recording schedules with the master password. Other recorder administration, local deletion and password-laptop selection remain unavailable over Tailscale.
 
 Switching off signs out Tailscale sessions. Browser approvals remain until revoked. If the link is unreachable, check that both devices are connected, the tailnet policy permits the client to reach TCP 8443 and the recorder allows incoming Tailscale connections. Keep Windows Firewall enabled. If a rule is needed, restrict it to TapoSync, the Tailscale interface and your intended client addresses. TapoSync does not configure firewall rules, port forwarding, Serve or Funnel.
 
@@ -252,7 +265,7 @@ LAN is off by default. No firewall, router or startup changes are made when you 
 1. Complete first-time login on the recorder. Only if LAN access is required, stop the tray app and launch `.\TapoSync.exe --lan 192.168.1.20`, substituting the recorder's reserved private IPv4 address. For the boot task use `-LanAddress 192.168.1.20` when registering it. Only explicit private IPv4 addresses are accepted. Restart without that option to disable LAN. Update the boot task too if applicable.
 2. The optional listener uses HTTPS port 8443 on that address. Verify and trust the public certificate from `%LOCALAPPDATA%\TapoSync\lan.pem` on your client before entering credentials. Keep `lan-key.pem` private. The generated certificate is self-signed. If Windows Firewall requires a rule, restrict it to the private profile and the intended client addresses.
 3. From the client open `https://192.168.1.20:8443` with your recorder’s IP. Enter the same login and a recognizable browser name. On the recorder, open **Security → Authorized browsers**. Match the displayed request code and IP, then approve with your master password. Sign in again on the client. After a client IP change or clearing cookies, approval is required again. Revocation invalidates that browser’s sessions.
-4. LAN clients can view, download, import and pin footage. Camera, storage, cloud and access administration remain on the recorder. The old pairing key no longer grants access.
+4. LAN clients can view, download, import and pin footage, and edit schedules with the master password. Other camera, storage, cloud and access administration remain on the recorder. The old pairing key no longer grants access.
 
 ### Updating the server
 

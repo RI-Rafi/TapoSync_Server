@@ -34,6 +34,7 @@ import {
   Link2,
   CircleAlert,
   CalendarDays,
+  CalendarClock,
   Settings2,
   Video,
   Monitor,
@@ -60,6 +61,7 @@ import "./recordings.css";
 import { TimeDial, SaveRecordings, clipKey, stamp } from "./RecordingTools";
 import RecordingPlayer from "./RecordingPlayer";
 import { Security, Gate, useAutoLock, Confirm } from "./Security";
+import Weekly from "./Weekly";
 
 const nav = [
   ["Overview", LayoutGrid],
@@ -72,6 +74,7 @@ const nav = [
   ["Host", Monitor],
   ["Security", Shield],
   ["Remote Tapo", Globe2],
+  ["Recording Schedule", CalendarClock],
 ] as const;
 const providers = { drive: "Google Drive", mega: "MEGA", none: "No cloud" };
 const modes = {
@@ -698,7 +701,9 @@ function Graph({ camera, save, compact = false }) {
 function Card({ c, edit, play, overview, pair }) {
   const remote = c.source === "direct";
   const live = overview && (c.source === "live" || remote);
-  const paired = remote ? c.automatic : c.enabled;
+  const paired = remote
+    ? c.automatic
+    : c.enabled && c.status !== "Paused by schedule";
   const ready = [
     "Recording",
     "Idle",
@@ -2306,7 +2311,12 @@ function App({ lock }) {
     api("logout", {}).catch(() => {});
   };
   const save = async (url, data, done?, message?) => {
-    if (!st.local && !url.startsWith("pin/") && url !== "security/password") {
+    if (
+      !st.local &&
+      !url.startsWith("pin/") &&
+      url !== "security/password" &&
+      url !== "schedules"
+    ) {
       tell("Open this setting on the recorder laptop.");
       return;
     }
@@ -2367,7 +2377,7 @@ function App({ lock }) {
           TapoSync
           <Lock />
         </button>
-        {[0, 1, 2, 9, 3, 4, 5, 6, 7, 8].map((i) => {
+        {[0, 1, 2, 10, 9, 3, 4, 5, 6, 7, 8].map((i) => {
           const [label, Icon] = nav[i];
           return (
             <div key={label}>
@@ -2433,7 +2443,8 @@ function App({ lock }) {
           </div>
         </div>
         <div className="content">
-          {page !== 2 && (
+          {page === 10 && <Weekly cameras={cs} api={api} save={save} />}
+          {page !== 2 && page !== 10 && (
             <div className="row heading">
               <div>
                 <h1>{nav[page][0]}</h1>
