@@ -118,6 +118,8 @@ Open **Recordings → All dates** to see the recording calendar. Blue squares ma
 
 **Continuous playback.** Open a thumbnail to follow that camera forward, including beyond the current page, date or search filter. The player flags gaps over two seconds and skips missing intervals. Compatible H.264 clips with optional AAC audio share one buffered timeline. Large files, track changes, compatibility playback and browsers without MediaSource may pause briefly between clips. Slow cloud downloads can also cause buffering. Use **Continuous** to switch to single-clip playback. **Save clip** downloads the currently displayed recording. Speeds range from 1× to 16×. Some browsers mute audio at high speeds.
 
+During playback the browser prepares up to one upcoming clip at 1–2×, two at 3–4× and three at 8–16×. It requests one at a time with a 32 MiB budget based on catalog sizes. Larger clips and compatibility conversions wait until needed. Pausing stops new speculative video requests. If the next clip cannot join the timeline, the player finishes the buffered footage and uses individual MP4s for the rest of the session. If the playing video itself fails, the player tries to resume at the same point. Close and reopen the player to try the timeline again.
+
 **Export selected clips.** On the recorder or in an approved Tailscale browser, use **Select** or **Select page** for local, RAM, Google Drive or MEGA videos. Select up to 1,000 clips across cameras, dates and pages, then tap **Import**. Selections last until cleared, locked or refreshed. Selecting a clip does not protect it from rotation. With no selection the arrow imports an external MP4 into Recordings.
 
 | Output format | What you get |

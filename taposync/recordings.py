@@ -116,10 +116,16 @@ def fragment(data):
             tracks = [src.streams.video[0]]
             if tracks[0].codec_context.name != "h264":
                 raise ValueError()
-            codecs = "avc1.42E01E"
+            avcc = tracks[0].codec_context.extradata
+            if not avcc or len(avcc) < 4 or avcc[0] != 1:
+                raise ValueError()
+            codecs = "avc1." + avcc[1:4].hex().upper()
             if src.streams.audio:
                 tracks.append(src.streams.audio[0])
                 if tracks[1].codec_context.name != "aac":
+                    raise ValueError()
+                config = tracks[1].codec_context.extradata
+                if not config or config[0] >> 3 != 2:
                     raise ValueError()
                 codecs += ", mp4a.40.2"
             with av.open(
@@ -131,10 +137,27 @@ def fragment(data):
                 },
             ) as dst:
                 streams = {t.index: dst.add_stream_from_template(t) for t in tracks}
+                # Start each playback fragment at zero. Align small AAC priming
+                # offsets, but preserve intentional A/V delays and B-frame order.
+                origin = None
+                offsets = {}
                 for packet in src.demux(*tracks):
-                    if packet.dts is not None:
-                        packet.stream = streams[packet.stream.index]
-                        dst.mux(packet)
+                    if packet.dts is None or packet.pts is None:
+                        continue
+                    index = packet.stream.index
+                    if index not in offsets:
+                        first = packet.pts * packet.time_base
+                        if origin is None:
+                            origin = first
+                        offsets[index] = (
+                            packet.pts
+                            if abs(first - origin) <= 0.1
+                            else round(origin / packet.time_base)
+                        )
+                    packet.pts -= offsets[index]
+                    packet.dts -= offsets[index]
+                    packet.stream = streams[index]
+                    dst.mux(packet)
         return Response(
             result.getvalue(), media_type="video/mp4", headers={"X-Codecs": codecs}
         )

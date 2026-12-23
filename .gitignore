@@ -28,6 +28,7 @@
 !/taposync/media.py
 !/taposync/buffer.py
 !/tests/test_buffer.py
+!/tests/playback.cjs
 !/taposync/preview.py
 !/taposync/security.py
 !/taposync/tailnet.py

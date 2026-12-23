@@ -577,6 +577,61 @@ def test_recording_time_search_and_next(system):
     assert c.get("/api/clips").json()[0]["start"] == base + 86400
 
 
+@pytest.mark.parametrize(
+    "camera,provider", [("camera-1", "drive"), ("camera-2", "mega")]
+)
+def test_timeline_normalizes_timestamps_without_changing_media(
+    system, camera, provider
+):
+    c = client(system)
+    raw = ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x96:rate=15",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=sample_rate=32000",
+        "-t",
+        2,
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "high",
+        "-c:a",
+        "aac",
+        "-output_ts_offset",
+        13,
+        "-movflags",
+        "frag_keyframe+delay_moov+default_base_moof",
+        "-f",
+        "mp4",
+        "pipe:1",
+    )
+    with av.open(io.BytesIO(raw)) as src:
+        assert src.start_time > 12 * av.time_base
+        avcc = src.streams.video[0].codec_context.extradata
+        video = [bytes(p) for p in src.demux(video=0) if p.size]
+    row = insert(system.s, cam=camera, data=raw)
+    endpoint = f"/api/media/{row['id']}/video"
+    system.s.pool.spill(row["path"])
+    cloud = system.clouds[provider]
+    for local in (True, False):
+        if not local:
+            cloud.tick()
+        result = c.get(endpoint + "?timeline=true")
+        assert result.status_code == 200
+        assert len(cloud.backend.reads) == (0 if local else 1)
+        assert (
+            result.headers["X-Codecs"] == f"avc1.{avcc[1:4].hex().upper()}, mp4a.40.2"
+        )
+        with av.open(io.BytesIO(result.content)) as media:
+            assert all(s.start_time == 0 for s in media.streams)
+            assert [bytes(p) for p in media.demux(video=0) if p.size] == video
+        assert c.get(endpoint).content == raw
+
+
 @pytest.mark.parametrize("encrypted", [False, True])
 def test_save_selected_and_continuous_playback(system, tmp_path_factory, encrypted):
     s = system.s
