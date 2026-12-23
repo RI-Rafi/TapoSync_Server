@@ -421,7 +421,7 @@ def publish(
         p = store.settings.destination(cid)
         eligible = (
             p != "none"
-            and start >= store.upload_from(p)
+            and start >= store.upload_from(p, cid)
             and cfg.needs_cloud(
                 {"start": start, "motion": motion or event}, time.time()
             )

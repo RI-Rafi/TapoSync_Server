@@ -110,6 +110,195 @@ def insert(s, age=90, cam="camera-1", data=b"payload", *, start=None):
     return s.rows("select * from clips where path=?", (rel,))[0]
 
 
+def save_storage(c, s, **changes):
+    return c.post(
+        "/api/settings",
+        json={
+            **s.settings.model_dump(),
+            **changes,
+            "confirmPassword": "test only long passphrase",
+        },
+    )
+
+
+def test_reserves_allow_zero(system):
+    s = system.s
+    c = client(system)
+    accounts = {p: {"cloud_reserve": 0, "cloud_gb": 15} for p in ("drive", "mega")}
+    assert save_storage(c, s, reserve=0, cloud_reserve=0, accounts=accounts).is_success
+    state = c.get("/api/state").json()
+    assert state["settings"]["reserve"] == state["settings"]["cloud_reserve"] == 0
+    assert all(worker["reserve"] == 0 for worker in state["clouds"].values())
+    for k in ("reserve", "cloud_reserve"):
+        assert save_storage(c, s, **{k: -0.1}).status_code == 422
+    for value, status in [(-1, 422), (15, 400), (0.25, 200)]:
+        accounts["mega"]["cloud_reserve"] = value
+        assert save_storage(c, s, accounts=accounts).status_code == status
+    assert s.settings.account("mega").cloud_reserve == 0.25
+
+
+def test_provider_swap_from_now_only(system):
+    s = system.s
+    c = client(system)
+    original = s.settings.routes.copy()
+    swapped = {"camera-1": "mega", "camera-2": "drive"}
+    saved = {}
+    pending = {}
+    for cam, p in original.items():
+        cfg = s.cameras()[cam]
+        cfg.storage_mode = "ram"
+        s.save(cam, cfg)
+        saved[cam] = insert(s, 600, cam)
+        system.clouds[p].tick()
+        cfg.storage_mode = "cloud"
+        s.save(cam, cfg)
+        pending[cam] = insert(s, 300, cam)
+        assert pending[cam]["buffered"]
+        s.run(
+            "INSERT INTO copies(clip,provider,state,retry) VALUES(?,?,'retry',?)",
+            (pending[cam]["id"], p, int(time.time()) + 60),
+        )
+    assert save_storage(c, s, routes=swapped).is_success
+    assert not s.rows("SELECT 1 FROM copies WHERE state='retry'")
+    assert not s.pool.held
+    cutoff = s.upload_from("mega", "camera-1")
+    assert cutoff > pending["camera-1"]["start"]
+    assert s.upload_from("drive", "camera-2") == cutoff
+    assert not s.upload_from("drive") and not s.upload_from("mega")
+    assert save_storage(c, s, reserve=0).is_success
+    again = Store(s.home)
+    try:
+        assert again.settings.routes == swapped
+        for cam, p in swapped.items():
+            assert again.upload_from(p, cam) == cutoff
+            assert Cloud(again, p).snapshot()["queue"] == 0
+    finally:
+        again.db.close()
+    for cam, p in swapped.items():
+        other = original[cam]
+        w = system.clouds[p]
+        late = insert(s, cam=cam, start=cutoff - 1)
+        assert late["local"] and not late["buffered"] and not late["fallback"]
+        assert s.file(pending[cam]["path"]).read_bytes() == b"payload"
+        assert s.file(saved[cam]["path"]).exists()
+        assert (
+            system.clouds[other].path(saved[cam])
+            in system.clouds[other].backend.objects
+        )
+        assert w.snapshot()["queue"] == 0
+        current = insert(s, cam=cam, start=cutoff)
+        assert w.snapshot()["queue"] == 1
+        w.tick()
+        assert w.path(current) in w.backend.objects and len(w.backend.objects) == 2
+        assert not w.backend.removed
+
+
+def test_switch_via_pause_and_default_keeps_other_camera_queue(system, monkeypatch):
+    s = system.s
+    c = client(system)
+    held = insert(s, 180, "camera-1")
+    other = insert(s, 180, "camera-2")
+    with monkeypatch.context() as m:
+
+        def full(*args):
+            raise OSError("full")
+
+        m.setattr("taposync.buffer.atomic_write", full)
+        assert save_storage(c, s, provider="mega", routes={}).status_code == 409
+    assert s.settings.destination("camera-1") == "drive"
+    assert held["path"] in s.pool.held
+    assert save_storage(c, s, routes={"camera-2": "mega"}).is_success
+    assert save_storage(c, s, provider="mega").is_success
+    assert s.upload_from("mega", "camera-1") and not s.upload_from("mega", "camera-2")
+    assert other["path"] in s.pool.held
+    w = system.clouds["mega"]
+    assert w.snapshot()["queue"] == 1
+    w.tick()
+    assert set(w.backend.objects) == {w.path(other)}
+
+
+@pytest.mark.parametrize(
+    "provider,old,new",
+    [("drive", "camera-1", "camera-2"), ("mega", "camera-2", "camera-1")],
+)
+def test_rotate_previous_camera_only_when_needed(system, provider, old, new):
+    s = system.s
+    c = client(system)
+    w = system.clouds[provider]
+    pinned = insert(s, 900, old)
+    w.tick()
+    s.run("UPDATE clips SET pin=1 WHERE id=?", (pinned["id"],))
+    prior = insert(s, 600, old)
+    w.tick()
+    assert save_storage(
+        c,
+        s,
+        routes={"camera-1": "mega", "camera-2": "drive"},
+        accounts={provider: {"cloud_gb": 10, "cloud_reserve": 0, "purge": True}},
+    ).is_success
+    w.free = 0
+    w.next_scan = 0
+    w.tick()
+    assert not w.backend.removed
+    latest = insert(s, cam=new, start=s.upload_from(provider, new))
+    w.tick()
+    assert w.backend.removed == [prior["start"]]
+    assert w.snapshot()["queue"] == 1
+    w.tick()
+    assert w.path(latest) in w.backend.objects and w.snapshot()["queue"] == 0
+    assert (
+        s.rows("SELECT state FROM copies WHERE clip=?", (pinned["id"],))[0]["state"]
+        == "ok"
+    )
+
+
+@pytest.mark.parametrize("fails", [True, False])
+def test_switch_during_active_upload(system, monkeypatch, fails):
+    s = system.s
+    drive, mega = system.clouds["drive"], system.clouds["mega"]
+    old = insert(s, age=180)
+    send = drive.backend.upload_buffer
+
+    def change_during_upload(*args):
+        updated = s.settings.model_copy(
+            update={"routes": {"camera-1": "mega", "camera-2": "mega"}}
+        )
+        s.set("settings", updated.model_dump_json())
+        if fails:
+            raise TimeoutError()
+        return send(*args)
+
+    monkeypatch.setattr(drive.backend, "upload_buffer", change_during_upload)
+    if fails:
+        with pytest.raises(TimeoutError):
+            drive.tick()
+        assert not s.rows("SELECT * FROM copies")
+    else:
+        drive.tick()
+        assert s.rows("SELECT provider,state FROM copies") == [
+            {"provider": "drive", "state": "ok"}
+        ]
+    assert s.file(old["path"]).read_bytes() == b"payload"
+    assert mega.snapshot()["queue"] == 0 and drive.snapshot()["queue"] == 0
+    assert not s.uploading
+
+
+def test_existing_backup_not_requeued_after_upgrade(system):
+    s = system.s
+    cfg = s.cameras()["camera-1"]
+    cfg.storage_mode = "ram"
+    s.save("camera-1", cfg)
+    old = insert(s)
+    system.clouds["drive"].tick()
+    # Simulate a pre-upgrade switch without a recorded timestamp.
+    s.settings.routes["camera-1"] = "mega"
+    w = system.clouds["mega"]
+    assert not s.upload_from("mega", "camera-1")
+    assert w.snapshot()["queue"] == 0
+    w.tick()
+    assert not w.backend.objects and s.file(old["path"]).exists()
+
+
 def test_clear_preserves_local_and_other_drive(system):
     s = system.s
     drive = system.clouds["drive"]
@@ -511,9 +700,18 @@ def test_delete_local_preserves_both_cloud_copies_and_playback(system, encrypted
 
     publish(s, cid, cfg, rel, file, start, 30, False, False, encode(original))
     vault.thumbnail(file).write_bytes(encode(b"thumbnail"))
-    for provider in ("drive", "mega"):
-        s.settings.routes[cid] = provider
-        system.clouds[provider].tick()
+    system.clouds["drive"].tick()
+    # Legacy catalogs can have verified copies on both providers. A route
+    # change now skips this clip, so seed the historical second copy directly.
+    mega = system.clouds["mega"]
+    row = s.rows("SELECT * FROM clips")[0]
+    path = mega.path(row)
+    identity = mega.backend.upload(s.root(), row, path)
+    s.run(
+        """INSERT INTO copies(clip,provider,remote,identity,size,state)
+        VALUES(?,'mega',?,?,?,'ok')""",
+        (row["id"], path, identity, row["size"]),
+    )
     records = s.rows("SELECT * FROM copies")
     assert len(records) == 2
     day = dt.date.fromtimestamp(start).isoformat()

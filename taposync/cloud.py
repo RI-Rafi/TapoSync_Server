@@ -229,8 +229,11 @@ class Cloud:
             return 0 if count else []
         query = (
             """ FROM clips c LEFT JOIN copies p ON p.clip=c.id AND p.provider=?
-            WHERE c.start>=? AND (c.local=1 OR c.buffered=1)
-            AND (p.state IS NULL OR p.state='retry') AND ("""
+            LEFT JOIN cloud_routes route ON route.cam=c.cam
+            WHERE c.start>=? AND c.start>=coalesce(route.since,0) AND (c.local=1 OR c.buffered=1)
+            AND (p.state IS NULL OR p.state='retry')
+            AND NOT EXISTS (SELECT 1 FROM copies other WHERE other.clip=c.id
+                AND other.state IN ('ok','expired')) AND ("""
             + " OR ".join(eligible)
             + ")"
         )
@@ -464,14 +467,18 @@ class Cloud:
             # Oldest day first, then oldest clip. Stop as soon as there is
             # enough room so a nearly full account never loses an entire day.
             for r in self.rotation_candidates(p):
-                cam = cams[r["cam"]]
-                if cfg.destination(r["cam"]) != p or cam.mode == "off":
+                cam = cams.get(r["cam"])
+                if not cam:
                     continue
-                expired = not cam.needs_cloud(r, now)
+                assigned = cfg.destination(r["cam"]) == p and cam.mode != "off"
+                # Previous assignments remain playable. Only reclaim them for
+                # an actual space shortage, never for an idle scan or prefetch.
+                expired = assigned and not cam.needs_cloud(r, now)
                 if prepare:
                     # Don't skip to a larger (or newer) clip for speculative space.
                     if (
-                        r["start"] >= queue[1]["start"]
+                        not assigned
+                        or r["start"] >= queue[1]["start"]
                         or not prepare <= r["size"] <= 32 * 1024**2
                     ):
                         break
@@ -493,14 +500,22 @@ class Cloud:
                 ):
                     raise ValueError("Unmanaged object")
                 with s.cloud_guard:
-                    if s.upload_from(p) != cutoff or s.settings != cfg:
+                    if s.upload_from(p) != cutoff or s.settings is not cfg:
                         return 0.2
-                    if (
-                        s.settings.destination(r["cam"]) != p
-                        or s.cameras()[r["cam"]] != cam
-                        or not s.rows(
-                            "SELECT 1 FROM clips WHERE id=? AND pin=0", (r["id"],)
-                        )
+                    if not assigned:
+                        # Recheck the waiting clip after taking the settings lock.
+                        # Never reclaim an old assignment for a cancelled transfer.
+                        waiting = queue[0]
+                        if s.cameras().get(waiting["cam"]) != cams[
+                            waiting["cam"]
+                        ] or not s.rows(
+                            """SELECT 1 FROM clips WHERE id=? AND path=?
+                                AND (local=1 OR buffered=1)""",
+                            (waiting["id"], waiting["path"]),
+                        ):
+                            return 0.2
+                    if s.cameras().get(r["cam"]) != cam or not s.rows(
+                        "SELECT 1 FROM clips WHERE id=? AND pin=0", (r["id"],)
                     ):
                         continue
                     removed = self.backend.remove(r)
@@ -585,10 +600,12 @@ class Cloud:
                 s.pool.stopping
                 or s.settings != cfg
                 or s.cameras()[r["cam"]] != cams[r["cam"]]
-                or r["start"] < s.upload_from(p)
+                or s.settings.destination(r["cam"]) != p
+                or r["start"] < s.upload_from(p, r["cam"])
                 or r["id"] in s.uploading
                 or not s.rows(
-                    "SELECT 1 FROM clips WHERE id=? AND path=? AND (local=1 OR buffered=1)",
+                    """SELECT 1 FROM clips WHERE id=? AND path=? AND (local=1 OR buffered=1)
+                    AND NOT EXISTS (SELECT 1 FROM copies WHERE clip=clips.id AND state IN ('ok','expired'))""",
                     (r["id"], r["path"]),
                 )
             ):
@@ -643,20 +660,23 @@ class Cloud:
             ):
                 raise
             attempt = (r["attempt"] or 0) + 1
-            s.run(
-                """INSERT OR REPLACE INTO copies(clip,provider,remote,size,state,attempt,retry)
-                SELECT ?,?,?,?, 'retry',?,? WHERE ?>=coalesce((SELECT v FROM config WHERE k=?),0)""",
-                (
-                    r["id"],
-                    p,
-                    remote,
-                    r["size"],
-                    attempt,
-                    now + min(900, 5 * 2 ** min(8, attempt)),
-                    r["start"],
-                    "upload-from:" + p,
-                ),
-            )
+            cid = r["cam"]
+            with s.guard:
+                if s.settings.destination(cid) == p and r["start"] >= s.upload_from(
+                    p, cid
+                ):
+                    s.run(
+                        """INSERT OR REPLACE INTO copies(clip,provider,remote,size,state,attempt,retry)
+                        VALUES(?,?,?,?, 'retry',?,?)""",
+                        (
+                            r["id"],
+                            p,
+                            remote,
+                            r["size"],
+                            attempt,
+                            now + min(900, 5 * 2 ** min(8, attempt)),
+                        ),
+                    )
             raise
         finally:
             with s.guard:

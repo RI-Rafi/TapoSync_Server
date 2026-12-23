@@ -299,6 +299,23 @@ function Toggle({ name, v, set, desc = "" }) {
 function form(obj, put) {
   const set = (k, v) => put((d) => ({ ...d, [k]: v }));
   return {
+    // Native number inputs can silently step a focused value on a wheel or
+    // trackpad gesture. Keep decimal drafts editable, including zero and .5.
+    gigabytes: (key, label) => (
+      <Field name={label}>
+        <input
+          type="text"
+          inputMode="decimal"
+          autoComplete="off"
+          required
+          value={obj[key] ?? ""}
+          onChange={(e) => {
+            const value = e.target.value.replace(",", ".");
+            if (/^\d*\.?\d*$/.test(value)) set(key, value);
+          }}
+        />
+      </Field>
+    ),
     text: (k, n, placeholder = "", type = "text") => (
       <Field name={n}>
         <input
@@ -1780,7 +1797,7 @@ function Archive({
                       {providers[p]}
                     </span>
                   ))}
-                  {!!r.local && r.backup === "retry" && (
+                  {!!r.local && !r.providers && r.backup === "retry" && (
                     <span className="amber">Upload retry</span>
                   )}
                 </div>
@@ -1864,6 +1881,40 @@ function Storage({ st, save, cloud, go, edit }) {
   const [personal, setPersonal] = useState(true);
   const [clientFile, setClientFile] = useState<File | null>(null);
   const [clientError, setClientError] = useState("");
+  const [sizeError, setSizeError] = useState("");
+  const sizeIssue = () => {
+    for (const key of cloud ? ["drive", "mega"] : ["disk"]) {
+      const local = key === "disk";
+      const name = local ? "Local archive" : providers[key];
+      const capacity = local ? cfg.local_gb : cfg.accounts[key].cloud_gb;
+      const reserve = local ? cfg.reserve : cfg.accounts[key].cloud_reserve;
+      if (
+        !Number.isFinite(+capacity) ||
+        +capacity < (local ? 1 : 0.5) ||
+        +capacity > 100000
+      )
+        return (
+          name +
+          " needs a valid storage limit between " +
+          (local ? 1 : 0.5) +
+          " and 100000 GB."
+        );
+      if (
+        reserve === "" ||
+        !Number.isFinite(+reserve) ||
+        +reserve < 0 ||
+        +reserve >= +capacity ||
+        +reserve > (local ? 10000 : 1000)
+      )
+        return (
+          name +
+          " needs a reserve of zero or more, smaller than the storage limit and at most " +
+          (local ? 10000 : 1000) +
+          " GB."
+        );
+    }
+    return "";
+  };
   const link = async () => {
     wait(true);
     setClientError("");
@@ -1912,8 +1963,28 @@ function Storage({ st, save, cloud, go, edit }) {
       <section className="panel">
         <h2>{cloud ? "Cloud destination" : "Local archive"}</h2>
         <form
+          onWheelCapture={() => {
+            const active = document.activeElement;
+            if (active instanceof HTMLInputElement && active.type === "number")
+              active.blur();
+          }}
+          onChange={() => setSizeError("")}
           onSubmit={(e) => {
             e.preventDefault();
+            const issue = sizeIssue();
+            if (issue) {
+              setSizeError(issue);
+              return;
+            }
+            const accounts = { ...cfg.accounts };
+            for (const key of ["drive", "mega"]) {
+              const policy = accounts[key];
+              accounts[key] = {
+                ...policy,
+                cloud_gb: Number(policy.cloud_gb),
+                cloud_reserve: Number(policy.cloud_reserve),
+              };
+            }
             if (
               (!cloud ||
                 !["drive", "mega"].some(
@@ -1934,13 +2005,13 @@ function Storage({ st, save, cloud, go, edit }) {
               save(
                 "settings",
                 cloud
-                  ? { ...cfg, ...(cfg.accounts[cfg.provider] || {}) }
+                  ? { ...cfg, accounts, ...(accounts[cfg.provider] || {}) }
                   : {
                       ...st.settings,
                       archive: cfg.archive,
-                      local_gb: cfg.local_gb,
+                      local_gb: Number(cfg.local_gb),
                       buffer_mb: selectedRam,
-                      reserve: cfg.reserve,
+                      reserve: Number(cfg.reserve),
                     },
               );
           }}
@@ -1974,6 +2045,13 @@ function Storage({ st, save, cloud, go, edit }) {
                       </option>
                     ))}
                   </select>
+                  {c.route_since > 0 &&
+                    (st.settings.routes[c.id] ?? st.settings.provider) !==
+                      "none" && (
+                      <small>
+                        Current assignment starts {when(c.route_since)}
+                      </small>
+                    )}
                 </Field>
               ))}
               <small>
@@ -2160,20 +2238,25 @@ function Storage({ st, save, cloud, go, edit }) {
                     )}
                   </div>
                   <div className="two">
-                    {limit.text("cloud_gb", "Cloud limit (GB)", "", "number")}
-                    {limit.text("cloud_reserve", "Reserve (GB)", "", "number")}
+                    {limit.gigabytes("cloud_gb", "Cloud limit (GB)")}
+                    {limit.gigabytes("cloud_reserve", "Reserve (GB)")}
                   </div>
+                  <small>
+                    Set the reserve to 0 to use all available space up to the
+                    cloud limit.
+                  </small>
                   {limit.toggle(
                     "purge",
                     "Automatic cloud cleanup",
-                    "Permanently delete expired clips and make room from the oldest day first. Bypasses trash. Protected clips and unrelated files stay untouched.",
+                    "Permanently delete expired clips and make room for new footage by removing the oldest unprotected clips on this account, including footage from previously assigned cameras. Protected clips and unrelated files stay untouched.",
                   )}
                 </>
               )}
               <small>
-                Each account has its own limit and cleanup policy. Changing
-                assignments leaves previous copies in place. Eligible local
-                footage can upload to the new account.
+                Switching providers starts backups with clips recorded from the
+                time you save. Earlier clips stay in their original locations,
+                including older SD footage downloaded later. Normal retention
+                and cleanup still apply.
               </small>
             </>
           ) : (
@@ -2209,9 +2292,13 @@ function Storage({ st, save, cloud, go, edit }) {
                 </small>
               </div>
               <div className="two">
-                {f.text("local_gb", "Allocation (GB)", "", "number")}
-                {f.text("reserve", "Reserve (GB)", "", "number")}
+                {f.gigabytes("local_gb", "Allocation (GB)")}
+                {f.gigabytes("reserve", "Reserve (GB)")}
               </div>
+              <small>
+                0 GB disables the local reserve. Leave some free space if
+                Windows shares the drive.
+              </small>
               <div className="hint">
                 <ShieldCheck />
                 Choose an empty folder before first capture. The recorder checks
@@ -2220,6 +2307,11 @@ function Storage({ st, save, cloud, go, edit }) {
                 removed under disk pressure.
               </div>
             </>
+          )}
+          {sizeError && (
+            <small role="alert" className="amber">
+              {sizeError}
+            </small>
           )}
           <button className="primary">
             <Save />

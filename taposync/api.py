@@ -182,6 +182,10 @@ def build(engine: Engine, lan_host=""):
         for cloud in clouds.values():
             cloud["used"] = sum(cloud["byCamera"].values())
         cameras = []
+        routes = {
+            r["cam"]: r["since"]
+            for r in s.rows("SELECT cam,since FROM cloud_routes WHERE since>0")
+        }
         for cid, cam in s.cameras().items():
             rec = s.rows(
                 """SELECT count(*) AS total,coalesce(sum(size),0) AS size,
@@ -219,6 +223,7 @@ def build(engine: Engine, lan_host=""):
                     **rec,
                     **live,
                     "engine_warning": cid in s.engine_faults,
+                    "route_since": routes.get(cid, 0),
                     "limit": cam.speed(now),
                 }
             )
@@ -386,8 +391,13 @@ def build(engine: Engine, lan_host=""):
                 raise HTTPException(
                     400, "Choose an empty, writable local folder below a drive root."
                 )
-        with s.cloud_guard:
+        try:
             s.set("settings", data.model_dump_json())
+        except OSError:
+            raise HTTPException(
+                409,
+                "Could not save pending RAM footage. Check local storage and retry the change.",
+            ) from None
         for wake in s.pool.wake.values():
             wake.set()
         s.log("settings", "Storage settings updated.")

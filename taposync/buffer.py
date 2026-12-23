@@ -122,7 +122,7 @@ class Pool:
                 "UPDATE clips SET buffered=0,local=1,fallback=(? AND start>=?) WHERE path=?",
                 (
                     int(fallback),
-                    self.s.upload_from(self.s.settings.destination(cid)),
+                    self.s.upload_from(self.s.settings.destination(cid), cid),
                     rel,
                 ),
             )

@@ -1,4 +1,5 @@
 import json
+import math
 import shutil
 import sqlite3
 import threading
@@ -83,7 +84,7 @@ class AccountLimit(BaseModel):
     learn: bool = True
     manual_gap: float = Field(default=2, ge=0.5, le=60)
     cloud_gb: float = Field(ge=0.5, le=100000)
-    cloud_reserve: float = Field(default=2, ge=0.1, le=1000)
+    cloud_reserve: float = Field(default=2, ge=0, le=1000)
     purge: bool = False
 
 
@@ -123,10 +124,10 @@ class Settings(BaseModel):
     reduce_on_battery: bool = True
     buffer_mb: int = Field(default=256, ge=32, le=4096)
     local_gb: float = Field(default=55, ge=1, le=100000)
-    reserve: float = Field(default=3, ge=0.1, le=10000)
+    reserve: float = Field(default=3, ge=0, le=10000)
     provider: Literal["drive", "mega", "none"] = "none"
     cloud_gb: float = Field(default=20, ge=0.5, le=100000)
-    cloud_reserve: float = Field(default=2, ge=0.1, le=1000)
+    cloud_reserve: float = Field(default=2, ge=0, le=1000)
     purge: bool = False
 
 
@@ -168,6 +169,8 @@ class Store:
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS config(k TEXT PRIMARY KEY,v);
+            CREATE TABLE IF NOT EXISTS cloud_routes(
+              cam TEXT PRIMARY KEY, provider TEXT NOT NULL, since INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS cameras(id TEXT PRIMARY KEY,cfg TEXT,auth BLOB);
             CREATE TABLE IF NOT EXISTS clips(
               id INTEGER PRIMARY KEY,cam TEXT,start INTEGER,seconds REAL,path TEXT UNIQUE,
@@ -238,15 +241,16 @@ class Store:
             """)
         if not self.get("installation"):
             self.set("installation", uuid.uuid4().hex)
+            archive = self.home / "Recordings"
             self.set(
                 "settings",
-                Settings(archive=str(self.home / "Recordings")).model_dump_json(),
+                Settings(archive=str(archive)).model_dump_json(),
             )
             self.save("camera-1", Camera(name="Camera 1", model="C225"))
             self.save(
                 "camera-2", Camera(name="Camera 2", model="C210", source="direct")
             )
-            self.claim(Path(self.settings.archive))
+            self.claim(archive)
         self.installation = self.get("installation")
         # Engine preferences change at a keyframe without closing the RTSP socket.
         self.engine_choices = {}
@@ -283,15 +287,81 @@ class Store:
         r = self.rows("SELECT v FROM config WHERE k=?", (key,))
         return r[0]["v"] if r else default
 
-    def upload_from(self, provider):
-        return self.get("upload-from:" + provider, 0)
+    def upload_from(self, provider, cid=None):
+        cutoff = self.get("upload-from:" + provider, 0)
+        if cid is not None:
+            rows = self.rows("SELECT since FROM cloud_routes WHERE cam=?", (cid,))
+            if rows:
+                cutoff = max(cutoff, rows[0]["since"])
+        return cutoff
+
+    def _save_settings(self, val):
+        """Keep queue history separate from the editable dashboard settings."""
+        new = Settings.model_validate_json(val)
+        with self.cloud_guard:
+            old = Settings.model_validate_json(self.get("settings"))
+            previous = {
+                r["cam"]: r["provider"]
+                for r in self.rows("SELECT cam,provider FROM cloud_routes")
+            }
+            changes = {}
+            for cid in self.cameras():
+                before, after = old.destination(cid), new.destination(cid)
+                if before == after:
+                    continue
+                # No cloud pauses a route. Remember its provider across a pause.
+                last = previous.get(cid, "none") if before == "none" else before
+                changes[cid] = (
+                    last if after == "none" else after,
+                    last != "none" and after not in ("none", last),
+                )
+
+            # Save volatile footage before cutting off its previous queue. Let
+            # capture through between spills. A failed spill aborts the change.
+            while True:
+                with self.guard:
+                    pending = next(
+                        (
+                            path
+                            for path, (cid, _, _) in self.pool.held.items()
+                            if cid in changes
+                        ),
+                        None,
+                    )
+                    if pending is not None:
+                        self.pool.spill(pending)
+                        continue
+                    cutoff = math.ceil(time.time())
+                    with self.mutex, self.db as db:
+                        for cid, (provider, switched) in changes.items():
+                            db.execute(
+                                """INSERT INTO cloud_routes VALUES(?,?,?)
+                                ON CONFLICT(cam) DO UPDATE SET provider=excluded.provider,
+                                since=max(since,excluded.since)""",
+                                (cid, provider, cutoff if switched else 0),
+                            )
+                            if not switched:
+                                continue
+                            db.execute(
+                                """DELETE FROM copies WHERE state='retry' AND clip IN
+                                (SELECT id FROM clips WHERE cam=? AND start<?)""",
+                                (cid, cutoff),
+                            )
+                            db.execute(
+                                "UPDATE clips SET fallback=0 WHERE cam=? AND start<? AND fallback=1",
+                                (cid, cutoff),
+                            )
+                        db.execute(
+                            "INSERT OR REPLACE INTO config VALUES('settings',?)", (val,)
+                        )
+                    self.settings = new
+                    break
+        self.pool.resize()
 
     def set(self, key, val):
+        if key == "settings" and hasattr(self, "pool"):
+            return self._save_settings(val)
         self.run("INSERT OR REPLACE INTO config VALUES(?,?)", (key, val))
-        if key == "settings":
-            self.settings = Settings.model_validate_json(val)
-            if hasattr(self, "pool"):
-                self.pool.resize()
 
     def save(self, cid, cfg, auth=None):
         before = self.cameras().get(cid)
@@ -419,13 +489,14 @@ class Store:
             target = min(cfg.local_gb * GB, free + used) - cfg.reserve * GB - incoming
             oldest = min(c.days for c in cams.values()) * DAY
             # Before expiry, evict cloud-verified or local-only clips first.
-            route, params = cfg.route_sql()
             cutoffs = {p: self.upload_from(p) for p in ("drive", "mega")}
             rows = self.rows(
-                f"""SELECT c.*,coalesce(p.state,'') as backup FROM clips c
-                LEFT JOIN copies p ON c.id=p.clip AND {route}
+                """SELECT c.*,coalesce(route.since,0) as since,
+                EXISTS(SELECT 1 FROM copies p WHERE p.clip=c.id
+                AND p.state IN ('ok','expired')) as backed FROM clips c
+                LEFT JOIN cloud_routes route ON route.cam=c.cam
                 WHERE local=1 AND pin=0 AND (start<=? OR ?) ORDER BY start""",
-                (*params, now - oldest, used > target),
+                (now - oldest, used > target),
             )
             pending = []
             removed = 0
@@ -454,9 +525,9 @@ class Store:
                 provider = cfg.destination(row["cam"])
                 if (
                     provider != "none"
-                    and row["start"] >= cutoffs[provider]
+                    and row["start"] >= max(cutoffs[provider], row["since"])
                     and cam.needs_cloud(row, now)
-                    and row["backup"] not in ("ok", "expired")
+                    and not row["backed"]
                 ):
                     pending.append(row)
                 else:
