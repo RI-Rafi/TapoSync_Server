@@ -2427,12 +2427,12 @@ function StorageActivity({ cameras }) {
     source: "",
   };
   return (
-    <section className="panel stack">
+    <section className="panel stack storage-statistics">
       <div className="row">
-        <h2>Storage activity</h2>
+        <h2>Storage Statistics</h2>
         <select
           className="activity-period"
-          aria-label="Storage activity period"
+          aria-label="Storage Statistics period"
           value={period}
           onChange={(e) => choose(e.target.value)}
         >
@@ -2901,28 +2901,30 @@ function App({ lock }) {
           {page === 0 && (
             <>
               <div className="split">
-                <section className="panel chart">
-                  <div className="row">
-                    <h2>Bandwidth schedule</h2>
-                    <button className="ghost" onClick={() => go(3)}>
-                      {c.name}
-                      <ArrowUpRight />
-                    </button>
-                  </div>
-                  <Graph camera={c} save={save} compact />
-                  <small className="caption">
-                    {c.source === "folder"
-                      ? "Export folder · " + c.status
-                      : c.recovery
-                        ? "SD gap recovery · " + c.recovery.status
-                        : c.automatic
-                          ? "Remote Tapo · " + c.status
-                          : "Enable automatic downloads or an export folder first"}
-                  </small>
-                </section>
+                <div className="overview-panels">
+                  <StorageActivity cameras={cs} />
+                  <section className="panel chart">
+                    <div className="row">
+                      <h2>Bandwidth schedule</h2>
+                      <button className="ghost" onClick={() => go(3)}>
+                        {c.name}
+                        <ArrowUpRight />
+                      </button>
+                    </div>
+                    <Graph camera={c} save={save} compact />
+                    <small className="caption">
+                      {c.source === "folder"
+                        ? "Export folder · " + c.status
+                        : c.recovery
+                          ? "SD gap recovery · " + c.recovery.status
+                          : c.automatic
+                            ? "Remote Tapo · " + c.status
+                            : "Enable automatic downloads or an export folder first"}
+                    </small>
+                  </section>
+                </div>
                 <Usage st={st} go={go} save={save} />
               </div>
-              <StorageActivity cameras={cs} />
               <section className="panel">
                 <div className="row">
                   <h2>Recent activity</h2>
