@@ -90,6 +90,9 @@ class Preview:
 
     def subscribe(self):
         with self.lock:
+            self.viewers = tuple(
+                v for v in self.viewers if not v.done.is_set() or v.output is not None
+            )
             if self.closed or len(self.viewers) >= 2:
                 return None
             viewer = Viewer()

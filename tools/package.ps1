@@ -49,6 +49,20 @@ try {
     & $python -m PyInstaller --noconfirm --onedir --windowed --name TapoSync --icon ui/icon.ico --hidden-import pystray._win32 --hidden-import uvicorn.logging --hidden-import uvicorn.loops.asyncio --hidden-import uvicorn.protocols.http.h11_impl --hidden-import uvicorn.lifespan.on --collect-submodules av --add-data "taposync/certs/tapo-cloud-roots.pem;taposync/certs" --exclude-module pytest --exclude-module tkinter run.py
     if ($LASTEXITCODE) { throw 'Packaging failed' }
     $release=Join-Path $PWD 'dist\TapoSync'
+    $gitCommand = Get-Command git.exe -ErrorAction SilentlyContinue
+    if ($gitCommand -and (Test-Path -LiteralPath '.git' -PathType Container)) {
+        $revision = & $gitCommand.Source rev-parse HEAD
+        if ($LASTEXITCODE -eq 0 -and $revision -match '^[a-f0-9]{40}$') {
+            $info = @{commit=$revision}
+            if ($Install) {
+                # Only a local install needs the checkout path. Never put it in the ZIP.
+                $info.root = $PWD.Path
+                $info.git = $gitCommand.Source
+                Copy-Item -LiteralPath 'tools\Update.ps1' -Destination $release
+            }
+            $info | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $release 'update.json') -Encoding UTF8
+        }
+    }
     New-Item -Path "$release\bin","$release\ui" -ItemType Directory -Force | Out-Null
     Copy-Item -LiteralPath 'bin/ffmpeg.exe','bin/rclone.exe' -Destination "$release\bin"
     Copy-Item -Recurse -LiteralPath 'ui/dist' -Destination "$release\ui"

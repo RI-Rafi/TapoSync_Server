@@ -88,6 +88,11 @@ const recordingModes = {
   ram: "RAM First",
   cloud: "Cloud First",
 };
+const writers = { nut: "Standard NUT", fmp4: "Direct MP4" };
+const writerHelp = {
+  nut: "Stage footage in NUT and convert to MP4 after each clip. Default for existing cameras.",
+  fmp4: "Write fragmented MP4 during capture. Local First avoids a second video write unless encryption is enabled.",
+};
 const recordingHelp = {
   local:
     "Record to disk from the start and keep the local MP4. Eligible clips also upload to the assigned account.",
@@ -170,6 +175,8 @@ const modelDefaults = {
   days: 3,
   mode: "hybrid",
   storage_mode: "local",
+  recording_engine: "nut",
+  engine_fallback: true,
   recent: 12,
   sensitivity: 50,
   schedule: [
@@ -338,6 +345,69 @@ const note = (
     Overview. Hourly limits apply to automatic downloads only.
   </div>
 );
+function EngineSettings({ c, change }) {
+  return (
+    <>
+      <ModePicker
+        label="Recording engine"
+        options={writers}
+        help={writerHelp}
+        value={c.recording_engine}
+        choose={(v) => change("recording_engine", v)}
+      />
+      {c.recording_engine === "fmp4" && (
+        <Toggle
+          name="Automatic fallback to Standard NUT"
+          desc="If Direct MP4 fails, keep using NUT until restart or an engine change."
+          v={c.engine_fallback}
+          set={(v) => change("engine_fallback", v)}
+        />
+      )}
+    </>
+  );
+}
+function EngineRow({ camera, save, local }) {
+  const [options, set] = useState(camera);
+  const dirty =
+    options.recording_engine !== camera.recording_engine ||
+    options.engine_fallback !== camera.engine_fallback;
+  return (
+    <section className="stack engine-row">
+      <div className="row">
+        <b>
+          <i className="camera-dot" style={{ background: camera.color }} />{" "}
+          {camera.name}
+        </b>
+        {local && (
+          <button
+            disabled={!dirty}
+            onClick={() =>
+              save("cameras/" + camera.id + "/engine", {
+                recording_engine: options.recording_engine,
+                engine_fallback: options.engine_fallback,
+              })
+            }
+          >
+            Apply
+          </button>
+        )}
+      </div>
+      {local ? (
+        <EngineSettings
+          c={options}
+          change={(key, value) => set({ ...options, [key]: value })}
+        />
+      ) : (
+        writers[camera.recording_engine]
+      )}
+      {camera.engine_warning && (
+        <small className="amber">
+          Using Standard NUT after a Direct MP4 failure.
+        </small>
+      )}
+    </section>
+  );
+}
 function CameraForm({ camera, close, save, st }) {
   const [c, put] = useState({ ...camera });
   const f = form(c, put);
@@ -441,6 +511,7 @@ function CameraForm({ camera, close, save, st }) {
             })}
         </div>
         {f.toggle("audio", "Record audio")}
+        {c.source === "live" && <EngineSettings c={c} change={f.set} />}
         <ModePicker
           label="Recording storage"
           options={recordingModes}
@@ -701,9 +772,7 @@ function Graph({ camera, save, compact = false }) {
 function Card({ c, edit, play, overview, pair }) {
   const remote = c.source === "direct";
   const live = overview && (c.source === "live" || remote);
-  const paired = remote
-    ? c.automatic
-    : c.enabled && c.status !== "Paused by schedule";
+  const paired = remote ? c.automatic : c.enabled;
   const ready = [
     "Recording",
     "Idle",
@@ -760,6 +829,12 @@ function Card({ c, edit, play, overview, pair }) {
               <FolderOpen />
             )}
             {sources[c.source]}
+            {c.source === "live" &&
+              (c.engine_warning ? (
+                <span className="amber"> · NUT fallback</span>
+              ) : (
+                " · " + writers[c.active_engine || c.recording_engine]
+              ))}
             {c.recovery?.count > 0 &&
               " · " + c.recovery.seconds + "s pending recovery"}
           </div>
@@ -2198,7 +2273,234 @@ function Storage({ st, save, cloud, go, edit }) {
     </div>
   );
 }
-function Host({ st }) {
+function StorageActivity({ cameras }) {
+  const [period, choose] = useState("30");
+  const [data, set] = useState(null);
+  const [error, fail] = useState("");
+  useEffect(() => {
+    let active = true,
+      timer;
+    set(null);
+    fail("");
+    async function refresh() {
+      try {
+        const result = await api("storage-activity?period=" + period);
+        if (active) {
+          set(result);
+          fail("");
+        }
+      } catch (e) {
+        if (active) fail(e.message);
+      } finally {
+        if (active) timer = setTimeout(refresh, 30000);
+      }
+    }
+    refresh();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [period]);
+  const gb = (n) =>
+    n > 0 && n < 1e7 ? "<0.01 GB" : (n / 1e9).toFixed(2) + " GB";
+  const fields = {
+    captured: "Recorded / imported",
+    downloaded: "SD downloads",
+    ssd: "Saved to SSD",
+    cloud: "Cloud uploads",
+    sd_cloud: "SD to cloud",
+  };
+  const totals = {
+    captured: 0,
+    downloaded: 0,
+    ssd: 0,
+    drive: 0,
+    mega: 0,
+    sd_cloud: 0,
+  };
+  const rows = (data?.rows || []).map((r) => {
+    for (const k of Object.keys(totals)) totals[k] += r[k];
+    const camera = cameras.find((c) => c.id === r.cam);
+    return {
+      ...r,
+      label: camera?.name || r.cam,
+      color: camera?.color,
+      cloud: r.drive + r.mega,
+    };
+  });
+  const summary = {
+    ...totals,
+    cloud: totals.drive + totals.mega,
+    label: "All cameras",
+    source: "",
+  };
+  return (
+    <section className="panel stack">
+      <div className="row">
+        <h2>Storage activity</h2>
+        <select
+          className="activity-period"
+          aria-label="Storage activity period"
+          value={period}
+          onChange={(e) => choose(e.target.value)}
+        >
+          {Object.entries({
+            "1": "1 day",
+            "7": "7 days",
+            "14": "14 days",
+            "30": "30 days",
+            "6m": "6 months",
+            "1y": "1 year",
+          }).map(([key, label]) => (
+            <option value={key} key={key}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </div>
+      {error && <small role="alert">{error}</small>}
+      {data ? (
+        <>
+          <small>
+            {data.start} – {data.end} · Recorder time · Tracking began{" "}
+            {data.since}
+          </small>
+          {[summary, ...rows].map((r) => (
+            <div
+              key={r.cam + "-" + r.source}
+              className={"activity-grid" + (r === summary ? " summary" : "")}
+            >
+              <div>
+                <b>
+                  {r.color && (
+                    <i className="camera-dot" style={{ background: r.color }} />
+                  )}{" "}
+                  {r.label}
+                </b>
+                <small>
+                  {r.source === "import"
+                    ? "Manual import"
+                    : sources[r.source] || "Total volume"}
+                </small>
+                {r !== summary && r.cloud > 0 && (
+                  <small>
+                    {[
+                      r.drive > 0 && "Drive " + gb(r.drive),
+                      r.mega > 0 && "MEGA " + gb(r.mega),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </small>
+                )}
+              </div>
+              {Object.entries(fields).map(([k, label]) => (
+                <div key={k}>
+                  <small>{label}</small>
+                  <b>{gb(r[k])}</b>
+                </div>
+              ))}
+            </div>
+          ))}
+          <div className="inline">
+            <Cloud /> Google Drive · {gb(totals.drive)} &nbsp; MEGA ·{" "}
+            {gb(totals.mega)}
+          </div>
+          <small>
+            Completed video files, including SSD fallback and verified uploads,
+            even after deletion. SD to cloud is part of cloud uploads. SD
+            downloads include recovered RTSP gaps. Totals exclude temporary
+            writes and network overhead.
+          </small>
+        </>
+      ) : (
+        !error && <small>Loading activity…</small>
+      )}
+    </section>
+  );
+}
+function UpdatePanel({ save }) {
+  const [info, set] = useState(null),
+    [busy, wait] = useState(false),
+    [error, fail] = useState("");
+  async function check() {
+    wait(true);
+    fail("");
+    try {
+      set(await api("updates"));
+    } catch (e) {
+      fail(e.message);
+      set(null);
+    } finally {
+      wait(false);
+    }
+  }
+  useEffect(() => {
+    if (!info?.running) return;
+    const timer = setTimeout(check, 15000);
+    return () => clearTimeout(timer);
+  }, [info]);
+  return (
+    <section className="panel stack">
+      <h2>Software updates</h2>
+      <small>
+        Check the public TapoSync main branch on GitHub. You can always use your
+        existing update BAT.
+      </small>
+      {error && (
+        <small className="amber" role="alert">
+          {error}
+        </small>
+      )}
+      {info?.running ? (
+        <div role="status">
+          Building and testing. The installer briefly stops recording and
+          restarts TapoSync. Reopen the dashboard after restart.
+        </div>
+      ) : (
+        <>
+          {info && (
+            <div role="status">
+              Installed {info.current.slice(0, 8)} ·{" "}
+              {info.ahead
+                ? "Ahead of GitHub"
+                : info.available
+                  ? "GitHub has " + info.latest.slice(0, 8)
+                  : "Up to date"}
+            </div>
+          )}
+          <button disabled={busy} onClick={check}>
+            {busy ? "Checking…" : "Check for updates"}
+          </button>
+          {info?.available &&
+            (info.automatic ? (
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() =>
+                  save(
+                    "updates",
+                    { revision: info.latest },
+                    () => set({ running: true }),
+                    "Build and install " +
+                      info.latest.slice(0, 8) +
+                      " from GitHub? Recording will briefly pause during installation and restart automatically.",
+                  )
+                }
+              >
+                Install update
+              </button>
+            ) : (
+              <small>
+                Automatic installation requires a clean local main checkout and
+                installed desktop build. Use the update BAT.
+              </small>
+            ))}
+        </>
+      )}
+    </section>
+  );
+}
+function Host({ st, save }) {
   return (
     <div className="split">
       <section className="panel">
@@ -2223,6 +2525,7 @@ function Host({ st }) {
           review login attempts and manage approved browsers.
         </p>
       </section>
+      {st.local && <UpdatePanel save={save} />}
     </div>
   );
 }
@@ -2364,6 +2667,7 @@ function App({ lock }) {
     </button>
   );
   const online = cs.filter((c) => c.status === "Recording").length;
+  const rtsp = cs.filter((c) => c.source === "live");
   return (
     <>
       <aside className={menu ? "open" : ""}>
@@ -2479,6 +2783,15 @@ function App({ lock }) {
               Archive unavailable. Reconnect the original recording drive.
             </div>
           )}
+          {page < 2 &&
+            rtsp.length >= 7 &&
+            rtsp.some((c) => c.recording_engine === "nut") && (
+              <div className="hint">
+                <CircleAlert />
+                With {rtsp.length} RTSP cameras, consider Direct MP4 in Cameras
+                to reduce temporary writes and conversion work.
+              </div>
+            )}
           {page < 2 && (
             <div className="two cards">
               {cs.map((c) => (
@@ -2517,6 +2830,7 @@ function App({ lock }) {
                 </section>
                 <Usage st={st} go={go} save={save} />
               </div>
+              <StorageActivity cameras={cs} />
               <section className="panel">
                 <div className="row">
                   <h2>Recent activity</h2>
@@ -2527,6 +2841,31 @@ function App({ lock }) {
                 <Events st={st} short />
               </section>
             </>
+          )}
+          {page === 1 && !!rtsp.length && (
+            <section className="panel stack">
+              <h2>RTSP recording engines</h2>
+              <small>
+                Engine changes apply at the next clip boundary.{" "}
+                {st.local
+                  ? "Apply each camera separately."
+                  : "Make changes on the recorder."}
+              </small>
+              <div className="two">
+                {rtsp.map((camera) => (
+                  <EngineRow
+                    key={[
+                      camera.id,
+                      camera.recording_engine,
+                      camera.engine_fallback,
+                    ].join("-")}
+                    camera={camera}
+                    save={save}
+                    local={st.local}
+                  />
+                ))}
+              </div>
+            </section>
           )}
           {page === 1 && (
             <section className="panel">
@@ -2623,7 +2962,7 @@ function App({ lock }) {
               <Events st={st} />
             </section>
           )}
-          {page === 7 && <Host st={st} />}
+          {page === 7 && <Host st={st} save={save} />}
           {page === 9 && (
             <Remote
               api={api}

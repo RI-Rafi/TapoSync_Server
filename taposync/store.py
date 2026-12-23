@@ -20,6 +20,8 @@ class Camera(BaseModel):
     name: str = Field(min_length=1, max_length=48)
     color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
     storage_mode: Literal["local", "ram", "cloud"] = "local"
+    recording_engine: Literal["nut", "fmp4"] = "nut"
+    engine_fallback: bool = True
     model: str = Field(default="C225", max_length=24)
     source: Literal["live", "folder", "direct"] = "live"
     enabled: bool = False
@@ -44,7 +46,15 @@ class Camera(BaseModel):
 
     def worker_config(self):
         # Schedules are read dynamically. Visual changes must not restart capture.
-        return self.model_dump_json(exclude={"schedule", "weekend", "color"})
+        return self.model_dump_json(
+            exclude={
+                "schedule",
+                "weekend",
+                "color",
+                "recording_engine",
+                "engine_fallback",
+            }
+        )
 
     def speed(self, now):
         t = time.localtime(now)
@@ -189,6 +199,43 @@ class Store:
                     db.execute(
                         f"ALTER TABLE clips ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"
                     )
+            if "origin" not in columns:
+                db.execute("ALTER TABLE clips ADD COLUMN origin TEXT")
+                db.execute("""UPDATE clips SET origin=(
+                    SELECT json_extract(cfg,'$.source') FROM cameras WHERE cameras.id=clips.cam
+                )""")
+            # Record successful transitions in the same transaction as the clip.
+            # Keep the totals independent of retention and provider rotation.
+            db.executescript("""
+            CREATE TABLE IF NOT EXISTS activity_daily(
+              day TEXT, cam TEXT, source TEXT, sd INTEGER, target TEXT, bytes INTEGER,
+              PRIMARY KEY(day,cam,source,sd,target));
+            INSERT OR IGNORE INTO config(k,v) VALUES('activity_since',datetime('now','localtime'));
+            CREATE TRIGGER IF NOT EXISTS activity_capture AFTER INSERT ON clips
+            WHEN NEW.origin IS NOT NULL BEGIN
+              INSERT INTO activity_daily VALUES(date('now','localtime'),NEW.cam,NEW.origin,
+                NEW.origin='direct' OR NEW.recovered>0,'received',NEW.size)
+              ON CONFLICT DO UPDATE SET bytes=bytes+excluded.bytes;
+            END;
+            CREATE TRIGGER IF NOT EXISTS activity_disk AFTER UPDATE OF local ON clips
+            WHEN NEW.local=1 AND OLD.local=0 BEGIN
+              INSERT INTO activity_daily VALUES(date('now','localtime'),NEW.cam,NEW.origin,
+                NEW.origin='direct' OR NEW.recovered>0,'ssd',NEW.size)
+              ON CONFLICT DO UPDATE SET bytes=bytes+excluded.bytes;
+            END;
+            CREATE TRIGGER IF NOT EXISTS activity_initial_disk AFTER INSERT ON clips
+            WHEN NEW.local=1 AND NEW.origin IS NOT NULL BEGIN
+              INSERT INTO activity_daily VALUES(date('now','localtime'),NEW.cam,NEW.origin,
+                NEW.origin='direct' OR NEW.recovered>0,'ssd',NEW.size)
+              ON CONFLICT DO UPDATE SET bytes=bytes+excluded.bytes;
+            END;
+            CREATE TRIGGER IF NOT EXISTS activity_upload AFTER INSERT ON copies
+            WHEN NEW.state='ok' BEGIN
+              INSERT INTO activity_daily SELECT date('now','localtime'),cam,origin,
+                origin='direct' OR recovered>0,NEW.provider,NEW.size FROM clips WHERE id=NEW.clip
+              ON CONFLICT DO UPDATE SET bytes=bytes+excluded.bytes;
+            END;
+            """)
         if not self.get("installation"):
             self.set("installation", uuid.uuid4().hex)
             self.set(
@@ -201,6 +248,9 @@ class Store:
             )
             self.claim(Path(self.settings.archive))
         self.installation = self.get("installation")
+        # Engine preferences change at a keyframe without closing the RTSP socket.
+        self.engine_choices = {}
+        self.engine_faults = set()
         self.settings = Settings.model_validate_json(self.get("settings"))
         from .buffer import Pool
         from .weekly import Schedules
@@ -244,6 +294,7 @@ class Store:
                 self.pool.resize()
 
     def save(self, cid, cfg, auth=None):
+        before = self.cameras().get(cid)
         self.run(
             """INSERT INTO cameras VALUES(?,?,?) ON CONFLICT(id)
         DO UPDATE SET cfg=excluded.cfg,auth=coalesce(excluded.auth,cameras.auth)""",
@@ -253,6 +304,18 @@ class Store:
                 protect(json.dumps(auth).encode()) if auth else None,
             ),
         )
+
+        if hasattr(self, "engine_choices"):
+            choice = (cfg.recording_engine, cfg.engine_fallback)
+            self.engine_choices[cid] = choice
+            if not before or (
+                before.recording_engine,
+                before.engine_fallback,
+                before.host,
+                before.stream,
+                before.enabled,
+            ) != (*choice, cfg.host, cfg.stream, cfg.enabled):
+                self.engine_faults.discard(cid)
 
     def cameras(self):
         return {

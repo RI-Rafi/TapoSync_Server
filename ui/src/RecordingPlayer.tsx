@@ -63,6 +63,17 @@ const MiB = 1024 ** 2;
 const aheadBudget = 32 * MiB;
 const timelineLimit = 48 * MiB;
 
+function gapLength(seconds: number) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  return (
+    (hours ? hours + "h " : "") +
+    (hours || minutes ? minutes + "m " : "") +
+    (seconds % 60) +
+    "s"
+  );
+}
+
 type Row = {
   id: number;
   cam: string;
@@ -415,7 +426,9 @@ export default function RecordingPlayer({ clip, cameras }) {
           {camera?.name} {current.start && " · " + stamp(current)}
         </strong>
         {current.gap > 0 && (
-          <small className="amber">Gap before clip · {current.gap}s</small>
+          <small className="amber">
+            Gap before clip · {gapLength(current.gap)}
+          </small>
         )}
         {status && !error && <small role="status">{status}</small>}
       </div>

@@ -43,7 +43,7 @@ Scheduling starts **off** for each camera. Until you enable it, an enabled RTSP 
 3. To reuse the grid, choose **New profile**, name it and adjust the tiles. Use **Save profile** to save the template and the selected camera’s settings together. Use **Save schedule** for a camera-only change. Confirm with the master password on every device, including an approved Tailscale or LAN browser. Unsaved edits have no effect. If someone else has made changes, reload before editing again.
 4. To apply a profile to another camera, choose that camera and profile, enable scheduling and save. Changes apply to that camera only. Deleting a profile requires confirmation and leaves existing camera schedules in place as custom grids. **Record 24x7** is permanent. Select it and save to allow every slot, or turn scheduling off and save to keep your grid for later.
 
-**Live Recording Schedule** uses the recorder’s local clock. At a black tile, TapoSync closes the allowed portion of the current segment and releases the RTSP connection. Local Live view shares that connection and pauses too. Capture resumes at the next available keyframe in an allowed slot. A scheduled break creates no footage, upload work or SD recovery request. Recovery remembers intentional breaks across restarts and schedule changes. Earlier clips and pending backups keep their usual rules.
+**Live Recording Schedule** uses the recorder’s local clock. At a black tile, TapoSync closes the allowed portion of the current segment. If you open Live view during a scheduled break, the recorder streams to your browser without saving, queueing or requesting SD recovery for that interval. It releases the RTSP connection when the last viewer leaves during a break. Capture resumes at the next available keyframe in an allowed slot. Earlier clips and pending backups keep their usual rules.
 
 **Download Schedule** uses the original time on the remote camera. Both manual and automatic Remote Tapo imports request only the selected portions of completed SD clips. For example, if downloads are enabled from 08:00 and a clip spans 07:59:45–08:00:15, only the final 15 seconds are requested. Actual seek precision depends on camera firmware. The separate **Bandwidth** page controls when automatic transfers run and how fast they run, using recorder time. Expanding a schedule can make older footage eligible within the selected date range and retention. Remote Live view is independent.
 
@@ -101,12 +101,20 @@ The dashboard reads the desktop client ID and secret locally. TapoSync requests 
 
 On **Overview**, select **Live view**. Up to two signed-in viewers can share one camera connection. The player waits for an H.264 keyframe and starts muted. Use the speaker for supported AAC or G.711 audio when camera audio is enabled. Live view uses the dashboard's existing access controls and port.
 
-* **Local RTSP** uses the active recording connection. Closing the player leaves recording running.
+* **Local RTSP** shares the recording connection or opens a preview on demand during a scheduled pause. The camera must remain enabled. Closing the player leaves scheduled recording unchanged.
 * **Remote Tapo** uses the camera paired through **Remote Tapo → Enable automatic downloads** on the recorder. Already paired cameras are ready, even without saved clips. The recorder requests HD video from Tapo only while someone is watching. It keeps preview data in memory and never saves or uploads it. **Stop and forget** removes this access. If the session expires, use **Renew access**.
 * Some Tapo firmware shares one connection for live viewing and SD playback. Live view waits for ongoing manual imports or gap recovery. Automatic SD downloads on that camera yield to Live view and retry unfinished clips from the beginning after the last viewer leaves, subject to the schedule and retention window. The camera keeps its own SD recording settings. Live video uses internet bandwidth outside the hourly download limit. Close the player when finished, especially on slow connections.
 * Remote compatibility depends on camera firmware and the Tapo relay. H.265 and additional media encryption are unsupported. Folder cards still play the latest recording. Open **Recordings** to play saved footage from any camera.
 
 ### RTSP timing and playback
+
+Choose **Standard NUT** or **Direct MP4** in camera settings or under **Cameras → RTSP recording engines**. Confirm the change on the recorder. Changing just the engine or fallback applies at the next clip boundary. At seven or more configured RTSP cameras the dashboard suggests Direct MP4 and leaves your selection unchanged.
+
+* **Standard NUT** is the default. It stages camera packets and prepares the MP4 after each segment.
+* **Direct MP4** copies H.264 video into roughly one-second MP4 fragments and handles AAC or G.711 audio during capture. Local First writes to disk and requests a disk sync about every three seconds. Unencrypted clips become the final MP4 by rename. Encryption still requires another write. RAM First and Cloud First use the shared buffer and can spill to disk.
+* **Automatic fallback** defaults on. A writer failure switches that camera to NUT at a usable keyframe. The warning appears on the camera and in Activity log. The saved preference remains Direct MP4. Restart or change the engine to retry. On a disconnect the writer tries to close the partial clip. On restart TapoSync recovers complete fragments left on disk and retains unusable files for inspection. Unsynced fragments, incomplete data and RAM-only clips can be lost.
+
+**Overview → Storage activity** shows completed video volume by camera and source. Select one, seven, fourteen or thirty days, six months or one year including today in recorder time. Tracking starts with this update. The totals survive rotation and deletion. SSD includes fallback files and excludes staging writes. Cloud totals count verified uploads by provider, including SD footage and recovered gaps. These figures measure activity, not current free space or device wear.
 
 Live capture checks audio and video packet times before recording and preview. When timestamps repeat, jump or reset, the recorder estimates the next timestamp using the encoded frame rate or audio samples. Video is still copied without re-encoding. The recorder logs timing corrections in **Activity log** at most once per 15 minutes per connection. Each clip starts on a keyframe, so a 30-second target can run longer. A real interruption can still leave a gap. Timestamp correction cannot recreate pictures that never arrived or repair frames missing from older files.
 
@@ -271,7 +279,7 @@ LAN is off by default. No firewall, router or startup changes are made when you 
 
 ### Updating the server
 
-Keep the recording directory and data folder outside the checkout and back them up privately. Use the same Windows account. The existing BAT file can continue to use the following commands.
+Keep the recording directory and data folder outside the checkout and back them up privately. Use the same Windows account. Install this version with the existing BAT first. After that, open **Windows host → Check for updates** on the recorder. An installed Git build with a clean main branch and the expected GitHub origin can install a checked revision after master password confirmation. This runs code from that repository. Review the changes before installing. The updater accepts only a fast-forward to the checked revision, builds and tests before stopping capture, then uses the existing installer and restart process. The existing BAT remains available with the same commands.
 
 ~~~bat
 git pull --ff-only

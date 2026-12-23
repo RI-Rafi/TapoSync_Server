@@ -14,6 +14,7 @@ $flat = @('TapoSync.exe','Install.ps1','Recover.py','StartOnBoot.ps1','README.md
 $asset = '^ui\\dist\\assets\\(?:index-[\w-]{8,}\.(?:js|css)|(?:inter|manrope)-[\w-]+\.woff2)$'
 
 # Neither a manifest nor a wildcard is ever used to enumerate deletion targets.
+$flat += @('Update.ps1','update.json')
 # Only actual files in known program subtrees can enter an inventory.
 function Test-ProgramFile([string]$Name) {
     if ($flat -contains $Name -or $Name -match $asset) { return $true }

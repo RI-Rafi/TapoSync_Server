@@ -106,12 +106,18 @@ class Engine:
                 if cfg.source == "live" and not self.s.weekly.live(cid, time.time()):
                     offline, delay = None, 2
                     report("Paused by schedule", speed=0, retry=0)
-                    stop.wait(1)
-                    continue
-                self.s.root()
+                    preview = self.previews.get(cid)
+                    if not preview or not any(
+                        not v.done.is_set() for v in preview.viewers
+                    ):
+                        stop.wait(1)
+                        continue
+                else:
+                    self.s.root()
                 if cfg.source == "live":
                     self.state[cid]["connection"] = time.monotonic_ns()
-                    report("Connecting", retry=0)
+                    if self.s.weekly.live(cid, time.time()):
+                        report("Connecting", retry=0)
                     live(self.s, cid, cfg, stop, report, self.previews)
                     if not stop.is_set() and self.s.weekly.live(cid, time.time()):
                         raise OSError("Source closed")
@@ -124,6 +130,13 @@ class Engine:
             except Exception as e:  # noqa: BLE001 - supervisor logs the fault and retries the worker
                 if stop.is_set():
                     break
+                if cfg.source == "live" and not self.s.weekly.live(cid, time.time()):
+                    # A preview failure during a planned pause is not a recording gap.
+                    preview = self.previews.pop(cid, None)
+                    if preview:
+                        preview.close()
+                    stop.wait(1)
+                    continue
                 if offline is None:
                     offline = time.time()
                     self.s.run(
@@ -151,6 +164,17 @@ class Engine:
                 "warning", f"Check interrupted SD import ({type(exc).__name__})."
             )
         for cid in self.s.cameras():
+            from .fragments import recover
+
+            for partial in (root / cid).glob("*/*/*/*.frag"):
+                if not partial.resolve().is_relative_to(root.resolve()):
+                    continue
+                try:
+                    recover(partial)
+                    partial.replace(partial.with_suffix(".fready"))
+                    self.s.log("recovery", "Recovered complete MP4 fragments.", cid)
+                except ValueError as exc:
+                    self.quarantine(partial, cid, exc)
             for partial in (root / cid / "inbox").glob("*.upload"):
                 if partial.resolve().is_relative_to(root.resolve()):
                     partial.unlink(missing_ok=True)
@@ -177,7 +201,11 @@ class Engine:
             if self.shutdown.is_set():
                 scratch.spill()
                 scratch.close()
-                scratch.path.replace(scratch.path.with_suffix(".ready"))
+                scratch.path.replace(
+                    scratch.path.with_suffix(
+                        ".fready" if scratch.path.suffix == ".frag" else ".ready"
+                    )
+                )
                 continue
             try:
                 finish(self.s, cid, scratch, start, cfg)
@@ -193,7 +221,9 @@ class Engine:
         cams = self.s.cameras()
         root = self.s.root()
         for cid, cfg in cams.items():
-            for path in sorted((root / cid).glob("*/*/*/*.ready")):
+            for path in sorted((root / cid).glob("*/*/*/*.*ready")):
+                if path.suffix not in (".ready", ".fready"):
+                    continue
                 if not path.resolve().is_relative_to(root.resolve()):
                     continue
                 try:
@@ -204,12 +234,25 @@ class Engine:
                         raise
                     self.quarantine(path, cid, exc)
                 except Exception as exc:  # noqa: BLE001 - isolate a bad clip without stopping capture
+                    if (
+                        path.suffix == ".fready"
+                        and cfg.engine_fallback
+                        and cfg.recording_engine == "fmp4"
+                        and cid not in self.s.engine_faults
+                    ):
+                        self.s.engine_faults.add(cid)
+                        self.s.log(
+                            "warning",
+                            "Direct MP4 validation failed. Using Standard NUT for future clips.",
+                            cid,
+                        )
                     self.quarantine(path, cid, exc)
                 if self.shutdown.is_set():
                     return
 
     def quarantine(self, path, cid, error):
-        path.replace(path.with_suffix(".damaged"))
+        if path.exists():
+            path.replace(path.with_suffix(".damaged"))
         self.s.log(
             "warning",
             f"Could not recover {path.stem} ({type(error).__name__}). Kept for inspection.",
@@ -249,6 +292,9 @@ class Engine:
                 if now - last >= 10:
                     self.s.pool.maintain()
                     self.s.set("heartbeat", now)
+                    self.s.run(
+                        "DELETE FROM activity_daily WHERE day < date('now','localtime','-367 days')"
+                    )
                     self.s.run("DELETE FROM sd_saved WHERE start<?", (now - 33 * DAY,))
                     self.s.cleanup(now)
                     self.s.run("DELETE FROM events WHERE ts<?", (now - 60 * DAY,))

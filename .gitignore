@@ -26,6 +26,10 @@
 !/taposync/adaptive.py
 !/taposync/engine.py
 !/taposync/media.py
+!/taposync/fragments.py
+!/taposync/updates.py
+!/tests/test_engines.py
+!/tools/Update.ps1
 !/taposync/buffer.py
 !/tests/test_buffer.py
 !/tests/playback.cjs

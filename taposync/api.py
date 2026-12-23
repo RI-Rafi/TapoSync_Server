@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import recordings, vault, weekly
+from . import recordings, updates, vault, weekly
 from .buffer import Scratch
 from .engine import Engine
 from .media import BASE, FFMPEG, finish
@@ -44,6 +44,11 @@ class DeleteLocal(BaseModel):
 class CameraInput(Camera):
     user: str = Field(default="", max_length=128)
     password: str = Field(default="", max_length=256)
+
+
+class WriterChoice(BaseModel):
+    recording_engine: Literal["nut", "fmp4"]
+    engine_fallback: bool
 
 
 class CloudInput(BaseModel):
@@ -120,6 +125,38 @@ def build(engine: Engine, lan_host=""):
     app.state.security = security
     recordings.install(app, engine, security)
     weekly.install(app, engine, security)
+    updates.install(app, security)
+
+    @app.get("/api/storage-activity")
+    def storage_activity(period: Literal["1", "7", "14", "30", "6m", "1y"] = "30"):
+        today = dt.date.today()
+        if period in ("6m", "1y"):
+            import calendar
+
+            year, month = divmod(
+                today.year * 12 + today.month - 1 - (6 if period == "6m" else 12), 12
+            )
+            start = dt.date(
+                year, month + 1, min(today.day, calendar.monthrange(year, month + 1)[1])
+            ) + dt.timedelta(days=1)
+        else:
+            start = today - dt.timedelta(days=int(period) - 1)
+        return {
+            "since": s.get("activity_since"),
+            "start": start,
+            "end": today,
+            "rows": s.rows(
+                """SELECT cam,source,
+                SUM(CASE WHEN target='received' AND sd=0 THEN bytes ELSE 0 END) captured,
+                SUM(CASE WHEN target='received' AND sd=1 THEN bytes ELSE 0 END) downloaded,
+                SUM(CASE WHEN target='ssd' THEN bytes ELSE 0 END) ssd,
+                SUM(CASE WHEN target='drive' THEN bytes ELSE 0 END) drive,
+                SUM(CASE WHEN target='mega' THEN bytes ELSE 0 END) mega,
+                SUM(CASE WHEN target IN ('drive','mega') AND sd=1 THEN bytes ELSE 0 END) sd_cloud
+                FROM activity_daily WHERE day BETWEEN ? AND ? GROUP BY cam,source ORDER BY cam,source""",
+                (start.isoformat(), today.isoformat()),
+            ),
+        }
 
     @app.get("/api/state")
     def state(request: Request):
@@ -181,6 +218,7 @@ def build(engine: Engine, lan_host=""):
                     else "",
                     **rec,
                     **live,
+                    "engine_warning": cid in s.engine_faults,
                     "limit": cam.speed(now),
                 }
             )
@@ -214,6 +252,17 @@ def build(engine: Engine, lan_host=""):
             "linked": [p for p in ("drive", "mega") if s.get("cloud:" + p)],
             "events": s.rows("SELECT * FROM events ORDER BY id DESC LIMIT 80"),
         }
+
+    @app.post("/api/cameras/{cid}/engine")
+    def writer(request: Request, cid: str, data: WriterChoice):
+        machine_only(request)
+        with s.recovery_guard, s.cloud_guard:
+            cfg = s.cameras().get(cid)
+            if not cfg or cfg.source != "live":
+                raise HTTPException(400, "Select a Local RTSP camera.")
+            s.save(cid, cfg.model_copy(update=data.model_dump()))
+            s.log("settings", "Recording engine preferences saved.", cid)
+        return {"ok": True}
 
     @app.post("/api/cameras/{cid}")
     def save(request: Request, cid: str, data: CameraInput):
@@ -699,6 +748,10 @@ def build(engine: Engine, lan_host=""):
             preview, viewer = await run_in_threadpool(subscribe, s, cid, camera.audio)
         else:
             preview = engine.previews.get(cid)
+            if camera.enabled and not preview and not s.weekly.live(cid, time.time()):
+                from .preview import Preview
+
+                preview = engine.previews.setdefault(cid, Preview())
             if not camera.enabled or not preview:
                 raise HTTPException(409, "Waiting for an active H.264 recording.")
             viewer = preview.subscribe()

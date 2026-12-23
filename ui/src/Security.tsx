@@ -292,6 +292,7 @@ export function useAutoLock(api, minutes, lock) {
 }
 
 const actions = {
+  updates: "Install update",
   schedules: "Save schedule",
   password: "Change master password",
   approve: "Approve browser",

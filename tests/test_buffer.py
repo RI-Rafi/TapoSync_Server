@@ -930,10 +930,12 @@ def test_sd_memory_playback(system, encrypted):
 
 
 @pytest.mark.parametrize("mode", ["ram", "cloud"])
-def test_live_pipeline(system, mode):
+@pytest.mark.parametrize("writer", ["nut", "fmp4"])
+def test_live_pipeline(system, mode, writer):
     s = system.s
     cid = "camera-1"
     cfg = s.cameras()[cid]
+    cfg.recording_engine = writer
     cfg.storage_mode = mode
     s.save(cid, cfg)
     source = s.home / "source.mkv"
@@ -960,6 +962,7 @@ def test_live_pipeline(system, mode):
         segment(s, cid, cfg, m, threading.Event(), lambda *a, **kw: None)
     assert s.pool.used and not list(s.root().rglob("*.ready"))
     system.finalize_ram()
+    assert not s.engine_faults
     w = system.clouds["drive"]
     w.tick()
     assert s.pool.used == 0

@@ -166,11 +166,13 @@ def test_black_week_never_opens_live_or_relay(store, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["local", "ram", "cloud"])
-def test_rtsp_stops_mid_segment(store, mode):
+@pytest.mark.parametrize("writer", ["nut", "fmp4"])
+def test_rtsp_stops_mid_segment(store, mode, writer):
     begin = int(datetime(2026, 5, 3, 0, 29, 57).timestamp())
     apply(store, "1" + "0" * 335)
     cfg = store.cameras()[CID]
     cfg.storage_mode = mode
+    cfg.recording_engine = writer
     cfg.audio = False
     store.save(CID, cfg)
     video = store.home / "fixture.mkv"

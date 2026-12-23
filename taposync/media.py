@@ -14,6 +14,7 @@ import av
 from PIL import ImageChops
 
 from .buffer import Scratch, atomic_write
+from . import fragments
 from .store import DAY, key_for
 from .vault import encrypt, seal, thumbnail
 
@@ -213,14 +214,20 @@ def remux(raw, target, audio, *, seconds=None, private=None):
 
 
 def finish(store, cid, path, start, cfg, event=False, *, recovered=0):
+    if not isinstance(path, Scratch) and path.suffix == ".fready":
+        path = fragments.reopen(store.pool, path)
     if isinstance(path, Scratch):
         try:
             return finish_buffer(store, cid, path, start, cfg, event, recovered)
         except Exception:
-            if path.path.suffix == ".nut" and not path.stream.closed:
+            if path.path.suffix in (".nut", ".frag") and not path.stream.closed:
                 path.spill()
                 path.close()
-                path.path.replace(path.path.with_suffix(".ready"))
+                path.path.replace(
+                    path.path.with_suffix(
+                        ".ready" if path.path.suffix == ".nut" else ".fready"
+                    )
+                )
             raise
         finally:
             path.close()
@@ -234,7 +241,9 @@ def finish_buffer(store, cid, raw, start, cfg, event, recovered):
     out.parent.mkdir(exist_ok=True, parents=True)
     thumb = thumbnail(out)
     # Remote Tapo already produced and fully decoded a verified MP4.
-    if raw.path.suffix == ".mp4" and (cfg.source == "direct" or recovered):
+    if raw.path.suffix in (".frag", ".fready") or (
+        raw.path.suffix == ".mp4" and (cfg.source == "direct" or recovered)
+    ):
         target = raw
     else:
         target = Scratch(store.pool, out.with_suffix(".mux"))
@@ -277,7 +286,18 @@ def finish_buffer(store, cid, raw, start, cfg, event, recovered):
             if encrypted:
                 data = encrypt(store, data)
         publish(
-            store, cid, cfg, rel, out, start, length, motion, event, data, recovered
+            store,
+            cid,
+            cfg,
+            rel,
+            out,
+            start,
+            length,
+            motion,
+            event,
+            data,
+            recovered,
+            imported=raw.path.suffix == ".upload",
         )
     finally:
         target.close()
@@ -356,13 +376,35 @@ def finish_disk(store, cid, path, start, cfg, event=False, recovered=0):
             tmp.unlink(missing_ok=True)
             preview.unlink(missing_ok=True)
     publish(
-        store, cid, cfg, rel, out, start, length, motion, event, recovered=recovered
+        store,
+        cid,
+        cfg,
+        rel,
+        out,
+        start,
+        length,
+        motion,
+        event,
+        recovered=recovered,
+        imported=path.suffix == ".upload",
     )
     path.unlink(missing_ok=True)
 
 
 def publish(
-    store, cid, cfg, rel, out, start, length, motion, event, data=None, recovered=0
+    store,
+    cid,
+    cfg,
+    rel,
+    out,
+    start,
+    length,
+    motion,
+    event,
+    data=None,
+    recovered=0,
+    *,
+    imported=False,
 ):
     live_segment = cfg.source == "live" and not event and not recovered
     # Conservatively treat footage around a camera disconnect as an event.
@@ -393,8 +435,8 @@ def publish(
                 atomic_write(out, data)
         size = len(data) if data is not None else out.stat().st_size
         db.execute(
-            """INSERT INTO clips(cam,start,seconds,path,size,motion,local,buffered,fallback,recovered)
-            VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO clips(cam,start,seconds,path,size,motion,local,buffered,fallback,recovered,origin)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 cid,
                 start,
@@ -406,6 +448,7 @@ def publish(
                 int(buffered),
                 int(fallback),
                 recovered,
+                "import" if imported else cfg.source,
             ),
         )
         if cfg.source == "live" and store.get("gap:" + cid):
@@ -528,13 +571,38 @@ def segment(
     lastbeat = 0
     lastvideo = time.monotonic()
 
-    def close():
+    def fallback(error):
+        if not allow_fallback:
+            raise error
+        if cid not in store.engine_faults:
+            store.engine_faults.add(cid)
+            store.log(
+                "warning",
+                "Direct MP4 unavailable. Continuing with Standard NUT until restart or engine change.",
+                cid,
+            )
+        report("Recording", active_engine="nut")
+
+    def close(broken=False):
         nonlocal output, scratch
         if output is not None:
             old, output = output, None
-            old.close()
+            direct = isinstance(old, fragments.Direct)
+            try:
+                old.close()
+            except (av.FFmpegError, ValueError, RuntimeError, OverflowError) as exc:
+                if not direct:
+                    raise
+                broken = True
+                if allow_fallback:
+                    fallback(exc)
             if scratch:
-                if not scratch.disk and not stop.is_set() and not store.pool.stopping:
+                if (
+                    not broken
+                    and not scratch.disk
+                    and not stop.is_set()
+                    and not store.pool.stopping
+                ):
                     store.pool.ready.put((cid, cfg, start, scratch))
                     scratch = None
                     return
@@ -542,14 +610,37 @@ def segment(
                 scratch.close()
                 scratch = None
             if current.exists():
-                current.replace(current.with_suffix(".ready"))
+                if direct and broken:
+                    try:
+                        fragments.recover(current)
+                    except ValueError:
+                        current.replace(current.with_suffix(".damaged"))
+                        store.log(
+                            "warning",
+                            "Interrupted MP4 has no complete fragment. Kept for inspection.",
+                            cid,
+                        )
+                        return
+                current.replace(current.with_suffix(".fready" if direct else ".ready"))
 
     try:
         for p in media.demux(*tracks):
-            # Stop before the first out-of-window packet, even mid-segment.
-            # The finally block seals the allowed prefix and releases the stream.
-            if stop.is_set() or not store.weekly.live(cid, wall()):
+            # Off-schedule video is only sent to active preview subscribers.
+            if stop.is_set():
                 break
+            if not store.weekly.live(cid, wall()):
+                if output is not None:
+                    report("Paused by schedule", speed=0, retry=0)
+                close()
+                if not preview or not any(not v.done.is_set() for v in preview.viewers):
+                    break
+                first = None
+                if p.stream in tracks and clocks[p.stream.index].apply(
+                    p, time.monotonic()
+                ):
+                    preview.push(p, tracks)
+                lastvideo = time.monotonic()
+                continue
             now_mono = time.monotonic()
             if p.stream not in tracks or not clocks[p.stream.index].apply(p, now_mono):
                 continue
@@ -599,21 +690,56 @@ def segment(
                     or current.with_suffix(".mp4").exists()
                     or current.with_suffix(".mp4.enc").exists()
                     or current.with_suffix(".ready").exists()
+                    or current.with_suffix(".frag").exists()
+                    or current.with_suffix(".fready").exists()
+                    or current.with_suffix(".damaged").exists()
                 ):
                     start += 1
                     current = store.file(key_for(cid, start) + ".nut")
                 if not store.weekly.live(cid, start):
                     break
                 current.parent.mkdir(exist_ok=True, parents=True)
-                if cfg.storage_mode != "local":
-                    scratch = Scratch(store.pool, current)
-                output = av.open(
-                    scratch if scratch is not None else str(current),
-                    "w",
-                    format="nut",
-                    options={"flush_packets": "1"},
+                choice, allow_fallback = store.engine_choices.get(
+                    cid, (cfg.recording_engine, cfg.engine_fallback)
                 )
-                streams = {s.index: output.add_stream_from_template(s) for s in tracks}
+                if choice == "fmp4" and not (
+                    allow_fallback and cid in store.engine_faults
+                ):
+                    current = current.with_suffix(".frag")
+                    scratch = Scratch(store.pool, current)
+                    if cfg.storage_mode == "local":
+                        scratch.spill()
+                    try:
+                        output = fragments.Direct(scratch, tracks)
+                    except (
+                        av.FFmpegError,
+                        ValueError,
+                        RuntimeError,
+                        OverflowError,
+                    ) as exc:
+                        scratch.close()
+                        scratch = None
+                        current.unlink(missing_ok=True)
+                        fallback(exc)
+                        current = current.with_suffix(".nut")
+                if output is None:
+                    if cfg.storage_mode != "local":
+                        scratch = Scratch(store.pool, current)
+                    output = av.open(
+                        scratch if scratch is not None else str(current),
+                        "w",
+                        format="nut",
+                        options={"flush_packets": "1"},
+                    )
+                    streams = {
+                        s.index: output.add_stream_from_template(s) for s in tracks
+                    }
+                report(
+                    "Recording",
+                    active_engine="fmp4"
+                    if isinstance(output, fragments.Direct)
+                    else "nut",
+                )
                 first = pts
             if output is None or pts < first:
                 continue
@@ -623,8 +749,16 @@ def segment(
             offset = round(first / float(p.time_base))
             p.dts -= offset
             p.pts -= offset
-            p.stream = streams[idx]
-            output.mux(p)
+            if isinstance(output, fragments.Direct):
+                try:
+                    output.mux(p)
+                except (av.FFmpegError, ValueError, RuntimeError, OverflowError) as exc:
+                    close(broken=True)
+                    fallback(exc)
+                    continue
+            else:
+                p.stream = streams[idx]
+                output.mux(p)
             if is_video:
                 video_count += 1
             if is_video and time.monotonic() - lastbeat > 3:
@@ -642,7 +776,7 @@ def live(store, cid, cfg, stop, report, previews):
         quote(user, safe=""), quote(password, safe=""), cfg.host, cfg.stream
     )
     with av.open(url, options={"rtsp_transport": "tcp"}, timeout=(12, 12)) as media:
-        preview = Preview()
+        preview = previews.get(cid) or Preview()
         if media.streams.video[0].codec_context.name == "h264":
             previews[cid] = preview
         try:

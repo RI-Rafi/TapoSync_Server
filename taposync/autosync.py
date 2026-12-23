@@ -362,7 +362,7 @@ def recover_sd(store):
                     )
                     continue
                 store.run(
-                    "INSERT OR IGNORE INTO clips(cam,start,seconds,path,size,motion,recovered) VALUES(?,?,?,?,?,?,?)",
+                    "INSERT OR IGNORE INTO clips(cam,start,seconds,path,size,motion,recovered,origin) VALUES(?,?,?,?,?,?,?,?)",
                     (
                         cid,
                         start,
@@ -371,6 +371,7 @@ def recover_sd(store):
                         video.stat().st_size,
                         2 if recovered else 1,
                         recovered,
+                        "live" if recovered else "direct",
                     ),
                 )
                 if recovered:
