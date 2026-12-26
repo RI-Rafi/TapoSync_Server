@@ -126,6 +126,7 @@ def build(engine: Engine, lan_host=""):
     recordings.install(app, engine, security)
     weekly.install(app, engine, security)
     updates.install(app, security)
+    engine.backups.install(app, security)
 
     @app.get("/api/storage-activity")
     def storage_activity(period: Literal["1", "7", "14", "30", "6m", "1y"] = "30"):

@@ -18,6 +18,8 @@ def spawn(fun, *args):
 
 class Engine:
     def __init__(self, store):
+        from .backups import Backups
+
         self.s = store
         budget = UploadBudget()
         self.clouds = {p: Cloud(store, p, budget) for p in ("drive", "mega")}
@@ -31,6 +33,7 @@ class Engine:
         self.threads = []
         self.started = int(time.time())
         self.errors = {}
+        self.backups = Backups(self)
 
     def start(self):
         from .gaps import run as recover_gaps
@@ -45,6 +48,7 @@ class Engine:
         self.threads = [
             spawn(self.manage),
             spawn(recover_gaps, self),
+            spawn(self.backups.run),
             *(spawn(self.cloud_loop, c) for c in self.clouds.values()),
         ]
 

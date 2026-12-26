@@ -28,6 +28,11 @@
 !/taposync/media.py
 !/taposync/fragments.py
 !/taposync/updates.py
+!/taposync/backups.py
+!/taposync/portable.py
+!/tests/test_backups.py
+!/ui/src/Backups.tsx
+!/ui/src/backups.css
 !/tests/test_engines.py
 !/tools/Update.ps1
 !/taposync/buffer.py

@@ -211,6 +211,25 @@ Open **Transfer details** on a provider card for measured throughput and hourly 
 
 **Rate limited** or **Transfer quota** means the affected worker pauses and retries automatically. It honors a retry delay when available, increases the pause on repeated limits and gradually speeds back up after success. The other provider runs independently. **Quota reached** indicates insufficient usable storage. Check the reserve, free space, protected clips and cleanup settings. A transfer limit alone never requests deletion.
 
+## Portable system backups
+
+1. On the recorder, connect Google Drive, MEGA or both in **Cloud backup**. A backup destination can differ from the video destinations.
+2. Open **Windows host → System configuration backup → Create recovery key**. Confirm the dashboard password and save the separate `TS1-` key offline or in a password manager. Anyone with the key and a backup can read the camera credentials. Keep the key away from the backup folder. It cannot be recreated from a replacement installation.
+3. Save **Backup settings**. Select a destination, automatic backups, recording catalogue and a retention count of 3, 5 or 10 verified files per account. Automatic backups start after setup. Use **Back up now** for an immediate cloud copy or **Download backup** for a local encrypted `.tsb` file. Check the last verification for each destination.
+4. If recording encryption is enabled or older encrypted clips are present, also export the separate media recovery kit in **Security**. Keep the password used at the time of that export. The system backup key alone cannot unlock encrypted videos.
+
+The recorder checks configuration changes after about a minute of inactivity, scans for catalogue changes every six hours and verifies the latest backup daily. Automatic operation continues while the dashboard is locked. A disconnected destination retries independently. A manual request can create a new version even if settings have not changed. Each version includes the configuration and, when enabled, its catalogue in one authenticated AES-256-GCM file. Files live in `TapoSync/System Backups`. Only verified backup versions tracked by this installation are eligible for backup rotation. Video retention does not manage this folder. If the account fills up, free space and check verification again.
+
+Included settings cover cameras, saved RTSP credentials, Tapo device access, SD download start dates, recording profiles and schedules, bandwidth limits, cloud routes and cutoffs, retention preferences, storage limits, recording engines and dashboard idle time. The optional catalogue includes recording timestamps, pins, locations, cloud object identifiers and SD download history. It excludes the videos themselves, dashboard login and password hash, approved browsers, network access, cloud credentials, pending upload jobs and the media encryption key. The file size limit is 16 MiB compressed and 48 MiB before compression.
+
+### Restore on a replacement Windows recorder
+
+1. Stop the original recorder before transferring its cameras and cloud recording folders. Create a new dashboard login on a fresh installation. Keep LAN and Tailscale disabled. Choose the new archive in **Storage** before restoring. Optionally copy your camera folders into that archive without replacing its `.taposync` marker.
+2. Open **Windows host → Restore backup** on the new recorder. Choose a local file, or link the original cloud account and select a version from the list. For Google Drive use the original OAuth client if possible. If the file is missing from the list, download it from Drive and use the local file option.
+3. Enter the original system recovery key and the new dashboard password. Review the timestamp, cameras, storage, RAM and expected copies. Supply the separate media recovery kit and export password if prompted. Only enable local matching for files you copied. Matching uses the relative path and byte count, and normal retention applies immediately.
+4. Confirm the transfer. Saved cameras can resume automatically. Folder cameras stay paused for review. Reconnect missing cloud accounts and sign in to Tapo again if the saved authorization has expired. Check playback before re-enabling automatic cloud deletion. The catalogue reflects the last snapshot. Actual cloud object IDs and sizes are checked on access. Missing local files do not appear as local videos.
+5. Configure backups on the new recorder with its own recovery key. Retain the original key for older files. Reconfigure remote access and Windows startup separately if needed.
+
 ## Security
 
 The top bar shows recorder date and time in 24-hour format, including when viewed from another time zone. Click the **TapoSync** logo above **Workspace** or the top **Lock** button to sign out of this dashboard. Recording and cloud workers continue.

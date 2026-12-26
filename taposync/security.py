@@ -315,6 +315,10 @@ class Access:
                 return JSONResponse({"detail": "Unrecognized host or network."}, 403)
             path = r.url.path
             if path.startswith("/api/"):
+                if path.startswith("/api/system-backup") and (
+                    not here or SCOPE in r.scope
+                ):
+                    return JSONResponse({"detail": "Use the recorder laptop."}, 403)
                 if SCOPE not in r.scope and (
                     path == "/api/tailnet-export"
                     or path.startswith("/api/recording-download/")
@@ -337,10 +341,13 @@ class Access:
                     size = r.headers.get("content-length", "")
                     if "transfer-encoding" in r.headers or not size.isdecimal():
                         return JSONResponse({"detail": "Content length required."}, 411)
+                    limit = (
+                        23 * 1024**2 if path == "/api/system-backup/preview" else 32768
+                    )
                     if (
-                        len(size) > 5
-                        or int(size) > 32768
-                        or len(await r.body()) > 32768
+                        len(size) > len(str(limit))
+                        or int(size) > limit
+                        or len(await r.body()) > limit
                     ):
                         return JSONResponse({"detail": "Request too large."}, 413)
                 if path.startswith(

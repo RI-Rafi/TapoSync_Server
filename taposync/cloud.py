@@ -709,4 +709,4 @@ class Cloud:
         s.run("UPDATE clips SET local=0,fallback=0 WHERE id=?", (row["id"],))
 
     def path(self, row):
-        return "TapoSync/" + self.s.installation + "/" + row["path"]
+        return "TapoSync/" + self.s.cloud_namespace + "/" + row["path"]

@@ -62,6 +62,7 @@ import { TimeDial, SaveRecordings, clipKey, stamp } from "./RecordingTools";
 import RecordingPlayer from "./RecordingPlayer";
 import { Security, Gate, useAutoLock, Confirm } from "./Security";
 import Weekly from "./Weekly";
+import Backups from "./Backups";
 
 const nav = [
   ["Overview", LayoutGrid],
@@ -2618,6 +2619,7 @@ function Host({ st, save }) {
         </p>
       </section>
       {st.local && <UpdatePanel save={save} />}
+      {st.local && <Backups st={st} api={api} Modal={Modal} />}
     </div>
   );
 }

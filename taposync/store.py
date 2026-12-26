@@ -252,6 +252,7 @@ class Store:
             )
             self.claim(archive)
         self.installation = self.get("installation")
+        self.cloud_namespace = self.get("cloud-namespace", self.installation)
         # Engine preferences change at a keyframe without closing the RTSP socket.
         self.engine_choices = {}
         self.engine_faults = set()
